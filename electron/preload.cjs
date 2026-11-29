@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   saveOcrConfig: (config) => ipcRenderer.invoke('ocr:save-config', config),
   windowControl: (action) => ipcRenderer.invoke('window:control', action),
   getWindowState: () => ipcRenderer.invoke('window:get-state'),
+  setHasDocument: (hasDoc) => ipcRenderer.send('window:set-has-doc', Boolean(hasDoc)),
   getPathForFile: (file) => webUtils.getPathForFile(file),
   onExternalPdfOpen: (callback) => {
     const handler = (_event, filePath) => callback(filePath);

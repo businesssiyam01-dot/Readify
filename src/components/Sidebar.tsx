@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type * as pdfjsLib from 'pdfjs-dist';
 import { BookOpen, Layers, ChevronRight } from 'lucide-react';
 import type { OutlineNode } from '../types/pdf';
@@ -16,33 +16,45 @@ interface ThumbnailItemProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
   pageNumber: number;
   isActive: boolean;
+  estimatedHeight: number;
   onSelectPage: (pageNumber: number) => void;
   registerRef: (pageNumber: number, el: HTMLButtonElement | null) => void;
   onRendered?: (pageNumber: number) => void;
 }
 
+const THUMB_TARGET_WIDTH = 194;
+const DEFAULT_THUMB_HEIGHT = 251;
+
 const ThumbnailItem: React.FC<ThumbnailItemProps> = React.memo(({
   pdfDoc,
   pageNumber,
   isActive,
+  estimatedHeight,
   onSelectPage,
   registerRef,
   onRendered,
 }) => {
-  const cardRef = useRef<HTMLButtonElement>(null);
+  const cardRef = useRef<HTMLButtonElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [rendered, setRendered] = useState(false);
   const [isNearViewport, setIsNearViewport] = useState(false);
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
 
-  useEffect(() => {
-    registerRef(pageNumber, cardRef.current);
-    return () => registerRef(pageNumber, null);
-  }, [pageNumber, registerRef]);
+  const setCardRef = useCallback(
+    (el: HTMLButtonElement | null) => {
+      cardRef.current = el;
+      registerRef(pageNumber, el);
+    },
+    [pageNumber, registerRef]
+  );
 
   useEffect(() => {
     setRendered(false);
+    setIsNearViewport(false);
+    if (canvasRef.current) {
+      canvasRef.current.style.height = '';
+    }
   }, [pdfDoc, pageNumber]);
 
   useEffect(() => {
@@ -77,8 +89,7 @@ const ThumbnailItem: React.FC<ThumbnailItemProps> = React.memo(({
         .then((page) => {
           if (cancelled) return;
           const baseViewport = page.getViewport({ scale: 1 });
-          const targetWidth = 180;
-          const scale = targetWidth / baseViewport.width;
+          const scale = THUMB_TARGET_WIDTH / baseViewport.width;
           const viewport = page.getViewport({ scale });
           const canvas = canvasRef.current;
           if (!canvas) return;
@@ -114,12 +125,18 @@ const ThumbnailItem: React.FC<ThumbnailItemProps> = React.memo(({
 
   return (
     <button
-      ref={cardRef}
+      ref={setCardRef}
       className={`thumb-card ${isActive ? 'active' : ''}`}
       onClick={() => onSelectPage(pageNumber)}
     >
       <div className="thumb-canvas-wrap">
-        <canvas ref={canvasRef} style={{ width: 180, minHeight: 100 }} />
+        <canvas
+          ref={canvasRef}
+          style={{
+            width: THUMB_TARGET_WIDTH,
+            minHeight: rendered ? undefined : estimatedHeight,
+          }}
+        />
       </div>
       <span className="thumb-label">{pageNumber}</span>
     </button>
@@ -166,9 +183,50 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectPage,
 }) => {
   const [tab, setTab] = useState<'pages' | 'outline'>('pages');
+  const [estimatedThumbHeight, setEstimatedThumbHeight] = useState(DEFAULT_THUMB_HEIGHT);
   const sidebarBodyRef = useRef<HTMLDivElement>(null);
   const thumbRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
-  const lastSyncedDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
+  const keepActiveCenteredUntilRef = useRef<number>(0);
+  const prevSyncRef = useRef<{
+    pdfDoc: pdfjsLib.PDFDocumentProxy | null;
+    isOpen: boolean;
+    tab: 'pages' | 'outline';
+    currentPage: number;
+  }>({
+    pdfDoc: null,
+    isOpen: false,
+    tab: 'pages',
+    currentPage: 1,
+  });
+
+  const hasOutline = outline.length > 0;
+  const activeTab: 'pages' | 'outline' = hasOutline ? tab : 'pages';
+
+  useEffect(() => {
+    if (!hasOutline && tab !== 'pages') {
+      setTab('pages');
+    }
+  }, [hasOutline, tab]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setEstimatedThumbHeight(DEFAULT_THUMB_HEIGHT);
+    pdfDoc
+      .getPage(1)
+      .then((page) => {
+        if (cancelled) return;
+        const baseViewport = page.getViewport({ scale: 1 });
+        if (baseViewport.width > 0) {
+          setEstimatedThumbHeight(
+            Math.max(80, Math.floor((THUMB_TARGET_WIDTH / baseViewport.width) * baseViewport.height))
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfDoc]);
 
   const registerThumbRef = useCallback((pageNum: number, el: HTMLButtonElement | null) => {
     if (el) thumbRefs.current.set(pageNum, el);
@@ -177,7 +235,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const scrollActiveThumbIntoView = useCallback(
     (behavior: ScrollBehavior) => {
-      if (!isOpen || tab !== 'pages') return;
+      if (!isOpen || activeTab !== 'pages') return;
       const container = sidebarBodyRef.current;
       const activeEl = thumbRefs.current.get(currentPage);
       if (!container || !activeEl) return;
@@ -198,21 +256,53 @@ export const Sidebar: React.FC<SidebarProps> = ({
       );
       container.scrollTo({ top: targetTop, behavior });
     },
-    [currentPage, isOpen, tab]
+    [currentPage, isOpen, activeTab]
   );
 
   useEffect(() => {
-    const isNewDoc = lastSyncedDocRef.current !== pdfDoc;
-    lastSyncedDocRef.current = pdfDoc;
-    const rafId = requestAnimationFrame(() => {
-      scrollActiveThumbIntoView(isNewDoc ? 'auto' : 'smooth');
-    });
-    return () => cancelAnimationFrame(rafId);
-  }, [pdfDoc, currentPage, isOpen, tab, scrollActiveThumbIntoView]);
+    const container = sidebarBodyRef.current;
+    if (!container) return;
+
+    const cancelAutoCenter = () => {
+      keepActiveCenteredUntilRef.current = 0;
+    };
+
+    container.addEventListener('wheel', cancelAutoCenter, { passive: true });
+    container.addEventListener('pointerdown', cancelAutoCenter, { passive: true });
+    container.addEventListener('touchstart', cancelAutoCenter, { passive: true });
+    return () => {
+      container.removeEventListener('wheel', cancelAutoCenter);
+      container.removeEventListener('pointerdown', cancelAutoCenter);
+      container.removeEventListener('touchstart', cancelAutoCenter);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const prev = prevSyncRef.current;
+    prevSyncRef.current = { pdfDoc, isOpen, tab: activeTab, currentPage };
+
+    if (!isOpen || activeTab !== 'pages') return;
+
+    const isNewDoc = prev.pdfDoc !== pdfDoc;
+    const justOpened = !prev.isOpen && isOpen;
+    const justSwitchedToPages = prev.tab !== 'pages' && activeTab === 'pages';
+    const isFarJump = Math.abs(currentPage - prev.currentPage) > 5;
+    const behavior: ScrollBehavior =
+      isNewDoc || justOpened || justSwitchedToPages || isFarJump ? 'auto' : 'smooth';
+
+    keepActiveCenteredUntilRef.current = performance.now() + 600;
+    scrollActiveThumbIntoView(behavior);
+  }, [pdfDoc, currentPage, isOpen, activeTab, scrollActiveThumbIntoView]);
+
+  useLayoutEffect(() => {
+    if (performance.now() < keepActiveCenteredUntilRef.current) {
+      scrollActiveThumbIntoView('auto');
+    }
+  }, [estimatedThumbHeight, scrollActiveThumbIntoView]);
 
   const handleThumbRendered = useCallback(
     (pageNum: number) => {
-      if (pageNum === currentPage) {
+      if (pageNum === currentPage || performance.now() < keepActiveCenteredUntilRef.current) {
         requestAnimationFrame(() => scrollActiveThumbIntoView('auto'));
       }
     },
@@ -222,44 +312,52 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside className={`sidebar ${isOpen ? 'open' : 'collapsed'}`} aria-hidden={!isOpen}>
       <div className="sidebar-inner">
-        <div className="sidebar-tabs">
-          <button
-            className={`sidebar-tab ${tab === 'pages' ? 'active' : ''}`}
-            onClick={() => setTab('pages')}
-          >
-            <Layers size={13} />
-            <span>Pages</span>
-          </button>
-          <button
-            className={`sidebar-tab ${tab === 'outline' ? 'active' : ''}`}
-            onClick={() => setTab('outline')}
-          >
-            <BookOpen size={13} />
-            <span>Outline</span>
-          </button>
+        {hasOutline && (
+          <div className="sidebar-tabs">
+            <button
+              className={`sidebar-tab ${activeTab === 'pages' ? 'active' : ''}`}
+              onClick={() => setTab('pages')}
+            >
+              <Layers size={13} />
+              <span>Pages</span>
+            </button>
+            <button
+              className={`sidebar-tab ${activeTab === 'outline' ? 'active' : ''}`}
+              onClick={() => setTab('outline')}
+            >
+              <BookOpen size={13} />
+              <span>Outline</span>
+            </button>
+          </div>
+        )}
+
+        <div
+          className={`sidebar-body ${activeTab !== 'pages' ? 'is-hidden' : ''}`}
+          ref={sidebarBodyRef}
+          aria-hidden={activeTab !== 'pages'}
+        >
+          {Array.from({ length: numPages }, (_, idx) => idx + 1).map((pageNum) => (
+            <ThumbnailItem
+              key={pageNum}
+              pdfDoc={pdfDoc}
+              pageNumber={pageNum}
+              isActive={pageNum === currentPage}
+              estimatedHeight={estimatedThumbHeight}
+              onSelectPage={onSelectPage}
+              registerRef={registerThumbRef}
+              onRendered={handleThumbRendered}
+            />
+          ))}
         </div>
 
-        <div className="sidebar-body" ref={sidebarBodyRef}>
-          {tab === 'pages' ? (
-            Array.from({ length: numPages }, (_, idx) => idx + 1).map((pageNum) => (
-              <ThumbnailItem
-                key={pageNum}
-                pdfDoc={pdfDoc}
-                pageNumber={pageNum}
-                isActive={pageNum === currentPage}
-                onSelectPage={onSelectPage}
-                registerRef={registerThumbRef}
-                onRendered={handleThumbRendered}
-              />
-            ))
-          ) : outline.length > 0 ? (
+        {hasOutline && (
+          <div
+            className={`sidebar-body ${activeTab !== 'outline' ? 'is-hidden' : ''}`}
+            aria-hidden={activeTab !== 'outline'}
+          >
             <OutlineBranch nodes={outline} onSelectPage={onSelectPage} />
-          ) : (
-            <div style={{ padding: 16, textAlign: 'center', fontSize: 12.5, color: 'var(--text-muted)' }}>
-              No bookmarks found in this PDF.
-            </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </aside>
   );

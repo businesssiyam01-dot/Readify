@@ -10,26 +10,39 @@ const {
   terminateOcrWorker,
 } = require('./ocrService.cjs');
 
-let mainWindow = null;
-let rendererReady = false;
-let pendingOpenFilePath = extractPdfPathFromArgv(process.argv);
+const windows = new Map(); // windowId -> { win, rendererReady, pendingFilePath, hasLoadedPdf }
+let pendingInitialPdfPaths = extractPdfPathsFromArgv(process.argv);
 
-function extractPdfPathFromArgv(argv) {
-  if (!Array.isArray(argv)) return null;
+function extractPdfPathsFromArgv(argv) {
+  if (!Array.isArray(argv)) return [];
+  const found = [];
+  const seen = new Set();
   for (const arg of argv.slice(1)) {
     if (!arg || typeof arg !== 'string') continue;
     if (arg.startsWith('-') || arg === '.') continue;
     try {
       const resolved = path.resolve(arg);
+      const key = resolved.toLowerCase();
       if (
+        !seen.has(key) &&
         resolved.toLowerCase().endsWith('.pdf') &&
         fs.existsSync(resolved) &&
         fs.statSync(resolved).isFile()
       ) {
-        return resolved;
+        seen.add(key);
+        found.push(resolved);
       }
     } catch {
       // Ignore invalid command line path arguments
+    }
+  }
+  return found;
+}
+
+function getTargetWindowForReuse() {
+  for (const meta of windows.values()) {
+    if (!meta.win.isDestroyed() && !meta.hasLoadedPdf && !meta.pendingFilePath) {
+      return meta;
     }
   }
   return null;
@@ -37,15 +50,26 @@ function extractPdfPathFromArgv(argv) {
 
 function deliverExternalPdf(filePath) {
   if (!filePath) return;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
-    if (rendererReady) {
-      mainWindow.webContents.send('file:open-external-pdf', filePath);
-      return;
-    }
+  if (!app.isReady()) {
+    pendingInitialPdfPaths.push(filePath);
+    return;
   }
-  pendingOpenFilePath = filePath;
+
+  const idleMeta = getTargetWindowForReuse();
+  if (idleMeta) {
+    const { win } = idleMeta;
+    if (win.isMinimized()) win.restore();
+    win.focus();
+    idleMeta.hasLoadedPdf = true;
+    if (idleMeta.rendererReady) {
+      win.webContents.send('file:open-external-pdf', filePath);
+    } else {
+      idleMeta.pendingFilePath = filePath;
+    }
+    return;
+  }
+
+  createWindow(filePath);
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -53,20 +77,33 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on('second-instance', (_event, commandLine) => {
-    const pdfPath = extractPdfPathFromArgv(commandLine);
-    if (pdfPath) {
-      deliverExternalPdf(pdfPath);
-    } else if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+    const pdfPaths = extractPdfPathsFromArgv(commandLine);
+    if (pdfPaths.length > 0) {
+      for (const pdfPath of pdfPaths) {
+        deliverExternalPdf(pdfPath);
+      }
+    } else {
+      const focused = BrowserWindow.getFocusedWindow();
+      const target =
+        focused && !focused.isDestroyed()
+          ? focused
+          : Array.from(windows.values()).find((m) => !m.win.isDestroyed())?.win;
+      if (target) {
+        if (target.isMinimized()) target.restore();
+        target.focus();
+      } else if (app.isReady()) {
+        createWindow();
+      }
     }
   });
 }
 
 app.on('open-file', (event, filePath) => {
   event.preventDefault();
-  const pdfPath = extractPdfPathFromArgv(['', filePath]);
-  if (pdfPath) deliverExternalPdf(pdfPath);
+  const pdfPaths = extractPdfPathsFromArgv(['', filePath]);
+  for (const pdfPath of pdfPaths) {
+    deliverExternalPdf(pdfPath);
+  }
 });
 
 function applyDwmWindowAttributes(win) {
@@ -86,9 +123,9 @@ function applyDwmWindowAttributes(win) {
   }
 }
 
-function getWindowStatePayload() {
+function getWindowStatePayload(win) {
   return {
-    isMaximized: mainWindow ? mainWindow.isMaximized() : false,
+    isMaximized: win && !win.isDestroyed() ? win.isMaximized() : false,
   };
 }
 
@@ -181,10 +218,20 @@ function getMinWindowSizeForWorkArea(workArea) {
   };
 }
 
-function createWindow() {
+function createWindow(initialFilePath = null) {
   nativeTheme.themeSource = 'dark';
 
-  const primaryWorkArea = screen.getPrimaryDisplay().workArea;
+  const anchorWin =
+    BrowserWindow.getFocusedWindow() ||
+    Array.from(windows.values())
+      .reverse()
+      .find((m) => !m.win.isDestroyed())?.win;
+
+  const targetDisplay =
+    anchorWin && !anchorWin.isDestroyed()
+      ? screen.getDisplayMatching(anchorWin.getBounds())
+      : screen.getPrimaryDisplay();
+  const primaryWorkArea = targetDisplay.workArea;
   const initialMin = getMinWindowSizeForWorkArea(primaryWorkArea);
   const initialWidth = Math.max(
     initialMin.minWidth,
@@ -195,12 +242,25 @@ function createWindow() {
     Math.min(820, Math.round(primaryWorkArea.height * 0.79))
   );
 
+  let initialX;
+  let initialY;
+  if (anchorWin && !anchorWin.isDestroyed() && !anchorWin.isMaximized() && !anchorWin.isFullScreen()) {
+    const prevBounds = anchorWin.getBounds();
+    const maxX = primaryWorkArea.x + Math.max(0, primaryWorkArea.width - initialWidth);
+    const maxY = primaryWorkArea.y + Math.max(0, primaryWorkArea.height - initialHeight);
+    initialX = Math.min(maxX, Math.max(primaryWorkArea.x, prevBounds.x + 28));
+    initialY = Math.min(maxY, Math.max(primaryWorkArea.y, prevBounds.y + 28));
+  }
+
   const disableGpu = process.argv.includes('--disable-gpu');
 
-  mainWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     title: 'Readify',
     width: initialWidth,
     height: initialHeight,
+    ...(typeof initialX === 'number' && typeof initialY === 'number'
+      ? { x: initialX, y: initialY }
+      : {}),
     minWidth: initialMin.minWidth,
     minHeight: initialMin.minHeight,
     titleBarStyle: 'hidden',
@@ -223,9 +283,18 @@ function createWindow() {
     },
   });
 
-  applyDwmWindowAttributes(mainWindow);
+  const winId = win.id;
+  const winMeta = {
+    win,
+    rendererReady: false,
+    pendingFilePath: initialFilePath || null,
+    hasLoadedPdf: Boolean(initialFilePath),
+  };
+  windows.set(winId, winMeta);
+
+  applyDwmWindowAttributes(win);
   try {
-    mainWindow.webContents.setVisualZoomLevelLimits(1, 1);
+    win.webContents.setVisualZoomLevelLimits(1, 1);
   } catch {
     // Ignore if unsupported
   }
@@ -235,11 +304,11 @@ function createWindow() {
   let clampSizeTimer = null;
 
   const clampWindowToMinimum = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (mainWindow.isMaximized() || mainWindow.isFullScreen()) return;
-    const bounds = mainWindow.getBounds();
+    if (win.isDestroyed()) return;
+    if (win.isMaximized() || win.isFullScreen()) return;
+    const bounds = win.getBounds();
     if (bounds.width < appliedMinWidth || bounds.height < appliedMinHeight) {
-      mainWindow.setSize(
+      win.setSize(
         Math.max(bounds.width, appliedMinWidth),
         Math.max(bounds.height, appliedMinHeight)
       );
@@ -247,14 +316,14 @@ function createWindow() {
   };
 
   const syncWindowMinimumSize = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    const display = screen.getDisplayMatching(mainWindow.getBounds());
+    if (win.isDestroyed()) return;
+    const display = screen.getDisplayMatching(win.getBounds());
     const { minWidth, minHeight } = getMinWindowSizeForWorkArea(display.workArea);
 
     if (minWidth !== appliedMinWidth || minHeight !== appliedMinHeight) {
       appliedMinWidth = minWidth;
       appliedMinHeight = minHeight;
-      mainWindow.setMinimumSize(minWidth, minHeight);
+      win.setMinimumSize(minWidth, minHeight);
     }
 
     if (clampSizeTimer) clearTimeout(clampSizeTimer);
@@ -272,38 +341,38 @@ function createWindow() {
     process.argv.includes('--prod');
 
   const showWindowSafely = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    applyDwmWindowAttributes(mainWindow);
+    if (win.isDestroyed()) return;
+    applyDwmWindowAttributes(win);
     syncWindowMinimumSize();
-    if (!mainWindow.isVisible()) {
-      mainWindow.show();
+    if (!win.isVisible()) {
+      win.show();
     }
-    applyDwmWindowAttributes(mainWindow);
+    applyDwmWindowAttributes(win);
   };
 
   let readyToShowFallbackTimer = setTimeout(() => {
     readyToShowFallbackTimer = null;
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+    if (!win.isDestroyed() && !win.isVisible()) {
       console.warn('[Readify] ready-to-show timed out; forcing window visible.');
       showWindowSafely();
     }
   }, 3000);
 
   if (!isProdMode) {
-    mainWindow.loadURL(devServerUrl).catch(() => {
+    win.loadURL(devServerUrl).catch(() => {
       if (fs.existsSync(distIndexPath)) {
-        mainWindow.loadFile(distIndexPath).catch((err) => {
+        win.loadFile(distIndexPath).catch((err) => {
           console.error('[Readify] Failed to load dist/index.html:', err);
         });
       }
     });
   } else {
-    mainWindow.loadFile(distIndexPath).catch((err) => {
+    win.loadFile(distIndexPath).catch((err) => {
       console.error('[Readify] Failed to load dist/index.html:', err);
     });
   }
 
-  mainWindow.once('ready-to-show', () => {
+  win.once('ready-to-show', () => {
     if (readyToShowFallbackTimer) {
       clearTimeout(readyToShowFallbackTimer);
       readyToShowFallbackTimer = null;
@@ -311,10 +380,10 @@ function createWindow() {
     showWindowSafely();
   });
 
-  mainWindow.webContents.once('did-finish-load', () => {
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+  win.webContents.once('did-finish-load', () => {
+    if (!win.isDestroyed() && !win.isVisible()) {
       setTimeout(() => {
-        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+        if (!win.isDestroyed() && !win.isVisible()) {
           if (readyToShowFallbackTimer) {
             clearTimeout(readyToShowFallbackTimer);
             readyToShowFallbackTimer = null;
@@ -325,7 +394,7 @@ function createWindow() {
     }
   });
 
-  mainWindow.webContents.on(
+  win.webContents.on(
     'did-fail-load',
     (_event, errorCode, errorDescription, validatedURL) => {
       console.error(
@@ -335,40 +404,40 @@ function createWindow() {
     }
   );
 
-  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+  win.webContents.on('render-process-gone', (_event, details) => {
     console.error('[Readify] Renderer process gone:', details);
   });
 
   const emitState = () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      applyDwmWindowAttributes(mainWindow);
-      mainWindow.webContents.send('window:state-changed', getWindowStatePayload());
+    if (!win.isDestroyed()) {
+      applyDwmWindowAttributes(win);
+      win.webContents.send('window:state-changed', getWindowStatePayload(win));
     }
   };
 
-  mainWindow.on('maximize', emitState);
-  mainWindow.on('unmaximize', emitState);
-  mainWindow.on('move', syncWindowMinimumSize);
+  win.on('maximize', emitState);
+  win.on('unmaximize', emitState);
+  win.on('move', syncWindowMinimumSize);
   screen.on('display-metrics-changed', syncWindowMinimumSize);
   screen.on('display-added', syncWindowMinimumSize);
   screen.on('display-removed', syncWindowMinimumSize);
 
-  mainWindow.webContents.on('context-menu', (_event, params) => {
+  win.webContents.on('context-menu', (_event, params) => {
     if (params.selectionText && params.selectionText.trim().length > 0) {
       const ctxMenu = Menu.buildFromTemplate([
         { role: 'copy', label: 'Copy' },
         { type: 'separator' },
         { role: 'selectAll', label: 'Select All' },
       ]);
-      ctxMenu.popup({ window: mainWindow });
+      ctxMenu.popup({ window: win });
     }
   });
 
-  mainWindow.webContents.on('did-start-loading', () => {
-    rendererReady = false;
+  win.webContents.on('did-start-loading', () => {
+    winMeta.rendererReady = false;
   });
 
-  mainWindow.on('closed', () => {
+  win.on('closed', () => {
     if (readyToShowFallbackTimer) {
       clearTimeout(readyToShowFallbackTimer);
       readyToShowFallbackTimer = null;
@@ -380,8 +449,7 @@ function createWindow() {
     screen.removeListener('display-metrics-changed', syncWindowMinimumSize);
     screen.removeListener('display-added', syncWindowMinimumSize);
     screen.removeListener('display-removed', syncWindowMinimumSize);
-    rendererReady = false;
-    mainWindow = null;
+    windows.delete(winId);
   });
 }
 
@@ -414,19 +482,27 @@ app.whenReady().then(() => {
   app.setName('Readify');
   migrateLegacyOcrConfig();
   Menu.setApplicationMenu(null);
-  ipcMain.handle('dialog:open-pdf', async () => {
-    if (!mainWindow) return null;
-    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+  ipcMain.handle('dialog:open-pdf', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return null;
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, {
       title: 'Open PDF Document',
       properties: ['openFile'],
       filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
     });
     if (canceled || filePaths.length === 0) return null;
-    return readPdfFromDisk(filePaths[0]);
+    const file = await readPdfFromDisk(filePaths[0]);
+    const meta = windows.get(win.id);
+    if (file && meta) meta.hasLoadedPdf = true;
+    return file;
   });
 
-  ipcMain.handle('file:read-pdf', async (_event, filePath) => {
-    return readPdfFromDisk(filePath);
+  ipcMain.handle('file:read-pdf', async (event, filePath) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const file = await readPdfFromDisk(filePath);
+    const meta = win && !win.isDestroyed() ? windows.get(win.id) : null;
+    if (file && meta) meta.hasLoadedPdf = true;
+    return file;
   });
 
   ipcMain.handle('file:read-pdf-range', async (_event, filePath, begin, end) => {
@@ -438,12 +514,18 @@ app.whenReady().then(() => {
     return readFileSlice(resolved, start, finish - start);
   });
 
-  ipcMain.handle('file:consume-pending-pdf', async () => {
-    rendererReady = true;
-    if (!pendingOpenFilePath) return null;
-    const filePath = pendingOpenFilePath;
-    pendingOpenFilePath = null;
-    return readPdfFromDisk(filePath);
+  ipcMain.handle('file:consume-pending-pdf', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return null;
+    const meta = windows.get(win.id);
+    if (!meta) return null;
+    meta.rendererReady = true;
+    if (!meta.pendingFilePath) return null;
+    const filePath = meta.pendingFilePath;
+    meta.pendingFilePath = null;
+    const file = await readPdfFromDisk(filePath);
+    if (file) meta.hasLoadedPdf = true;
+    return file;
   });
 
   ipcMain.handle('file:list-workspace-pdfs', async () => {
@@ -466,22 +548,38 @@ app.whenReady().then(() => {
     return saveOcrConfig(config);
   });
 
-  ipcMain.handle('window:get-state', async () => {
-    return getWindowStatePayload();
+  ipcMain.handle('window:get-state', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    return getWindowStatePayload(win);
   });
 
-  ipcMain.handle('window:control', async (_event, action) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (action === 'minimize') mainWindow.minimize();
+  ipcMain.handle('window:control', async (event, action) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return;
+    if (action === 'minimize') win.minimize();
     else if (action === 'maximize') {
-      if (mainWindow.isMaximized()) mainWindow.unmaximize();
-      else mainWindow.maximize();
+      if (win.isMaximized()) win.unmaximize();
+      else win.maximize();
     } else if (action === 'close') {
-      mainWindow.close();
+      win.close();
     }
   });
 
-  createWindow();
+  ipcMain.on('window:set-has-doc', (event, hasDoc) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return;
+    const meta = windows.get(win.id);
+    if (meta) meta.hasLoadedPdf = Boolean(hasDoc);
+  });
+
+  const initialPaths = pendingInitialPdfPaths.splice(0);
+  if (initialPaths.length > 0) {
+    for (const pdfPath of initialPaths) {
+      createWindow(pdfPath);
+    }
+  } else {
+    createWindow();
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

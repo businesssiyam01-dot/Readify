@@ -63,6 +63,7 @@ export interface ElectronAPI {
   saveOcrConfig: (config: OcrConfig) => Promise<OcrConfig>;
   windowControl: (action: 'minimize' | 'maximize' | 'close') => Promise<void>;
   getWindowState: () => Promise<WindowState>;
+  setHasDocument?: (hasDoc: boolean) => void;
   getPathForFile: (file: File) => string;
   onExternalPdfOpen: (callback: (filePath: string) => void) => () => void;
   onWindowStateChange: (callback: (state: WindowState) => void) => () => void;

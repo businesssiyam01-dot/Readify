@@ -1,8 +1,14 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { LoadedPdfFile, OutlineNode, SearchMatch } from '../types/pdf';
 import { findNormalizedPageMatches, type PdfTextPiece } from '../utils/bengaliNormalize';
+
+export interface PasswordPromptState {
+  fileName: string;
+  incorrect: boolean;
+  submitting: boolean;
+}
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -78,12 +84,18 @@ export function usePdfDocument(loadedFile: LoadedPdfFile | null) {
   const [outline, setOutline] = useState<OutlineNode[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [passwordPrompt, setPasswordPrompt] = useState<PasswordPromptState | null>(null);
+  const passwordCallbackRef = useRef<((password: string) => void) | null>(null);
 
   useEffect(() => {
+    passwordCallbackRef.current = null;
+    setPasswordPrompt(null);
+
     if (!loadedFile || (!loadedFile.data && !loadedFile.initialChunk)) {
       setPdfDoc(null);
       setNumPages(0);
       setOutline([]);
+      setLoading(false);
       setError(null);
       return;
     }
@@ -114,11 +126,24 @@ export function usePdfDocument(loadedFile: LoadedPdfFile | null) {
           throw new Error('No PDF data available');
         }
 
+        activeTask.onPassword = (updatePassword: (password: string) => void, reason: number) => {
+          if (cancelled) return;
+          passwordCallbackRef.current = updatePassword;
+          setLoading(false);
+          setPasswordPrompt({
+            fileName: file.name,
+            incorrect: reason === pdfjsLib.PasswordResponses.INCORRECT_PASSWORD,
+            submitting: false,
+          });
+        };
+
         const doc = await activeTask.promise;
         if (cancelled) {
           await doc.destroy();
           return;
         }
+        passwordCallbackRef.current = null;
+        setPasswordPrompt(null);
         setPdfDoc(doc);
         setNumPages(doc.numPages);
 
@@ -131,6 +156,8 @@ export function usePdfDocument(loadedFile: LoadedPdfFile | null) {
         }
       } catch (err) {
         if (!cancelled) {
+          passwordCallbackRef.current = null;
+          setPasswordPrompt(null);
           setError(err instanceof Error ? err.message : 'Failed to load PDF');
           setPdfDoc(null);
           setNumPages(0);
@@ -144,9 +171,19 @@ export function usePdfDocument(loadedFile: LoadedPdfFile | null) {
 
     return () => {
       cancelled = true;
+      passwordCallbackRef.current = null;
       activeTask?.destroy().catch(() => {});
     };
   }, [loadedFile]);
+
+  const submitPassword = useCallback((password: string) => {
+    const callback = passwordCallbackRef.current;
+    if (!callback) return;
+    passwordCallbackRef.current = null;
+    setLoading(true);
+    setPasswordPrompt((prev) => (prev ? { ...prev, submitting: true } : prev));
+    callback(password);
+  }, []);
 
   const searchText = useCallback(
     async (query: string, shouldCancel?: () => boolean): Promise<SearchMatch[]> => {
@@ -173,5 +210,14 @@ export function usePdfDocument(loadedFile: LoadedPdfFile | null) {
     [pdfDoc]
   );
 
-  return { pdfDoc, numPages, outline, loading, error, searchText };
+  return {
+    pdfDoc,
+    numPages,
+    outline,
+    loading,
+    error,
+    passwordPrompt,
+    submitPassword,
+    searchText,
+  };
 }

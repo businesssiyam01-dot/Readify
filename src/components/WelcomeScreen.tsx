@@ -72,11 +72,11 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
 
         {combined.length > 0 && (
           <div>
-            <div className="popover-title" style={{ marginBottom: 10 }}>
+            <div className="popover-title quick-section-title">
               Quick Open Documents
             </div>
             <div className="quick-grid">
-              {combined.slice(0, 6).map((file) => {
+              {combined.slice(0, 3).map((file) => {
                 const saved = getReadingState(file);
                 return (
                   <button

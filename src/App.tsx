@@ -8,6 +8,7 @@ import { FloatingToolbar } from './components/FloatingToolbar';
 import { SearchBar } from './components/SearchBar';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import { OcrResultModal } from './components/OcrResultModal';
+import { PasswordModal } from './components/PasswordModal';
 import { normalizeCopiedText } from './utils/bengaliNormalize';
 import {
   getReadingState,
@@ -116,7 +117,27 @@ export default function App() {
     height: 792,
   });
 
-  const { pdfDoc, numPages, outline, loading, error, searchText } = usePdfDocument(loadedFile);
+  const {
+    pdfDoc,
+    numPages,
+    outline,
+    loading,
+    error,
+    passwordPrompt,
+    submitPassword,
+    searchText,
+  } = usePdfDocument(loadedFile);
+
+  const cancelPasswordPrompt = useCallback(() => {
+    pendingRestoreRef.current = null;
+    setIsRestoringScroll(false);
+    setLoadedFile(null);
+  }, []);
+
+  useEffect(() => {
+    document.title = loadedFile?.name ? `${loadedFile.name} — Readify` : 'Readify';
+    window.electronAPI?.setHasDocument?.(Boolean(loadedFile));
+  }, [loadedFile]);
 
   useEffect(() => {
     if (!pdfDoc) return;
@@ -810,7 +831,9 @@ export default function App() {
         e.preventDefault();
         stepZoom(-0.15);
       } else if (e.key === 'Escape') {
-        if (ocrModal.open) {
+        if (passwordPrompt) {
+          cancelPasswordPrompt();
+        } else if (ocrModal.open) {
           setOcrModal((prev) => ({ ...prev, open: false }));
         } else if (activeOcrRequestIdRef.current !== null) {
           cancelActiveOcr();
@@ -854,6 +877,8 @@ export default function App() {
   }, [
     handleOpenDialog,
     pdfDoc,
+    passwordPrompt,
+    cancelPasswordPrompt,
     ocrMode,
     ocrModal.open,
     searchOpen,
@@ -1307,6 +1332,16 @@ export default function App() {
             setOcrModal((prev) => ({ ...prev, open: false }));
             setOcrMode(true);
           }}
+        />
+      )}
+
+      {passwordPrompt && (
+        <PasswordModal
+          fileName={passwordPrompt.fileName}
+          incorrect={passwordPrompt.incorrect}
+          submitting={passwordPrompt.submitting}
+          onSubmit={submitPassword}
+          onCancel={cancelPasswordPrompt}
         />
       )}
 

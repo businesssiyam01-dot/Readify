@@ -97,7 +97,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
       <div className="toolbar-divider" />
 
       <button
-        className="glass-btn icon-only"
+        className="glass-btn icon-only page-nav-btn"
         disabled={currentPage <= 1}
         onClick={() => onJumpPage(currentPage - 1)}
         title="Previous Page"
@@ -116,7 +116,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
       </form>
 
       <button
-        className="glass-btn icon-only"
+        className="glass-btn icon-only page-nav-btn"
         disabled={currentPage >= numPages}
         onClick={() => onJumpPage(currentPage + 1)}
         title="Next Page"
@@ -167,17 +167,16 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
       <div className="toolbar-divider" />
 
       <button
-        className={`glass-btn ${ocrMode ? 'active' : ''}`}
+        className={`glass-btn icon-only ${ocrMode ? 'active' : ''}`}
         onClick={onToggleOcrMode}
+        aria-label="OCR"
         title={
           ocrMode
             ? 'OCR Active — Drag to scan & copy (Esc to cancel)'
             : 'Drag anywhere to OCR (Alt+Drag for Text • Alt or Ctrl+Shift+O to toggle)'
         }
-        style={{ padding: '0 10px', gap: 5 }}
       >
         <ScanText size={15} />
-        <span>OCR</span>
       </button>
     </div>
   );
