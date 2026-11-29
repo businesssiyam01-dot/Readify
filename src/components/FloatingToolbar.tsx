@@ -171,8 +171,8 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         onClick={onToggleOcrMode}
         title={
           ocrMode
-            ? 'OCR Select Active (Hold Alt + Drag for Text • Tap Alt or Ctrl+Shift+O to switch)'
-            : 'Switch to OCR Select (Alt • Ctrl+Shift+O • Right-Drag)'
+            ? 'OCR Active — Drag to scan & copy (Esc to cancel)'
+            : 'Drag anywhere to OCR (Alt+Drag for Text • Alt or Ctrl+Shift+O to toggle)'
         }
         style={{ padding: '0 10px', gap: 5 }}
       >

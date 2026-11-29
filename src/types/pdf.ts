@@ -19,6 +19,7 @@ export interface LoadedPdfFile {
 export interface OcrPayload {
   rawPng: Uint8Array;
   cleanPng: Uint8Array;
+  requestId?: number;
 }
 
 export interface OcrResult {
@@ -26,6 +27,7 @@ export interface OcrResult {
   confidence: number;
   engine: 'gemini' | 'offline';
   fallbackReason?: string;
+  cancelled?: boolean;
 }
 
 export interface OcrConfig {
@@ -56,6 +58,7 @@ export interface ElectronAPI {
   consumePendingPdf: () => Promise<LoadedPdfFile | null>;
   getSamplePdfs: () => Promise<WorkspacePdfItem[]>;
   recognizeImage: (payload: OcrPayload) => Promise<OcrResult>;
+  cancelOcr: (requestId?: number) => Promise<void>;
   getOcrConfig: () => Promise<OcrConfig>;
   saveOcrConfig: (config: OcrConfig) => Promise<OcrConfig>;
   windowControl: (action: 'minimize' | 'maximize' | 'close') => Promise<void>;

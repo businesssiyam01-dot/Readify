@@ -4,6 +4,36 @@ const { app } = require('electron');
 const { createWorker } = require('tesseract.js');
 
 let workerPromise = null;
+const activeOcrControllers = new Map();
+
+function createTimedAbortSignal(timeoutMs, externalSignal) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error('Gemini request timed out'));
+  }, timeoutMs);
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason || new Error('OCR cancelled'));
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternalAbort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
 
 function getConfigPath() {
   return path.join(app.getPath('userData'), 'ocr-config.json');
@@ -83,8 +113,18 @@ async function getOcrWorker() {
   return workerPromise;
 }
 
-async function recognizeWithTesseract(imageBytes) {
+async function recognizeWithTesseract(imageBytes, externalSignal) {
+  if (externalSignal?.aborted) {
+    const abortErr = new Error('OCR cancelled');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
   const worker = await getOcrWorker();
+  if (externalSignal?.aborted) {
+    const abortErr = new Error('OCR cancelled');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
   const buffer = Buffer.from(imageBytes);
   const {
     data: { text, confidence },
@@ -97,50 +137,60 @@ async function recognizeWithTesseract(imageBytes) {
   };
 }
 
-async function callGeminiModel(model, base64Png, apiKey) {
+async function callGeminiModel(model, base64Png, apiKey, externalSignal) {
+  if (externalSignal?.aborted) {
+    const abortErr = new Error('OCR cancelled');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    signal: AbortSignal.timeout(15000),
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [
-        {
-          parts: [
-            {
-              text: [
-                'Extract all visible text and formulas from this image verbatim.',
-                '- Preserve exact Bengali and English words, spelling, punctuation, numbering, and line breaks.',
-                '- Whenever a mathematical or accounting formula has a stacked horizontal fraction bar (numerator over denominator), ALWAYS format that formula in inline LaTeX using `$...$` and `\\frac{numerator}{denominator}` (for example: `1. PBP = $\\frac{NCO}{Annual\\ CFAT}$ (CFAT সমান হলে)` or `2. PBP = $A + \\frac{NCO - C}{D}$ (CFAT অসমান হলে)`). Keep Bengali text outside `$...$`, and use `\\ ` for spaces inside multi-word names in LaTeX.',
-                '- Do NOT convert ordinary inline prose slashes (such as `Value/Base`) into `\\frac`; only use `\\frac` for stacked fraction formulas.',
-                '- Output ONLY the extracted text without markdown code fences or commentary.',
-              ].join('\n'),
-            },
-            {
-              inline_data: {
-                mime_type: 'image/png',
-                data: base64Png,
+  const { signal, cleanup } = createTimedAbortSignal(15000, externalSignal);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              {
+                text: [
+                  'Extract all visible text and formulas from this image verbatim.',
+                  '- Preserve exact Bengali and English words, spelling, punctuation, numbering, and line breaks.',
+                  '- Whenever a mathematical or accounting formula has a stacked horizontal fraction bar (numerator over denominator), ALWAYS format that formula in inline LaTeX using `$...$` and `\\frac{numerator}{denominator}` (for example: `1. PBP = $\\frac{NCO}{Annual\\ CFAT}$ (CFAT সমান হলে)` or `2. PBP = $A + \\frac{NCO - C}{D}$ (CFAT অসমান হলে)`). Keep Bengali text outside `$...$`, and use `\\ ` for spaces inside multi-word names in LaTeX.',
+                  '- Do NOT convert ordinary inline prose slashes (such as `Value/Base`) into `\\frac`; only use `\\frac` for stacked fraction formulas.',
+                  '- Output ONLY the extracted text without markdown code fences or commentary.',
+                ].join('\n'),
               },
-            },
-          ],
-        },
-      ],
-      generationConfig: { temperature: 0 },
-    }),
-  });
+              {
+                inline_data: {
+                  mime_type: 'image/png',
+                  data: base64Png,
+                },
+              },
+            ],
+          },
+        ],
+        generationConfig: { temperature: 0 },
+      }),
+    });
 
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(json?.error?.message || `Gemini HTTP ${res.status}`);
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(json?.error?.message || `Gemini HTTP ${res.status}`);
+    }
+    const text = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (typeof text !== 'string') {
+      throw new Error('Empty response from Gemini');
+    }
+    return text.trim();
+  } finally {
+    cleanup();
   }
-  const text = json?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (typeof text !== 'string') {
-    throw new Error('Empty response from Gemini');
-  }
-  return text.trim();
 }
 
-async function recognizeWithGemini(rawPngBytes, apiKey) {
+async function recognizeWithGemini(rawPngBytes, apiKey, externalSignal) {
   const base64Png = Buffer.from(rawPngBytes).toString('base64');
   const models = [
     'gemini-flash-lite-latest',
@@ -151,14 +201,22 @@ async function recognizeWithGemini(rawPngBytes, apiKey) {
   let lastError = null;
 
   for (const model of models) {
+    if (externalSignal?.aborted) {
+      const abortErr = new Error('OCR cancelled');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
     try {
-      const text = await callGeminiModel(model, base64Png, apiKey);
+      const text = await callGeminiModel(model, base64Png, apiKey, externalSignal);
       return {
         text,
         confidence: 99,
         engine: 'gemini',
       };
     } catch (err) {
+      if (externalSignal?.aborted) {
+        throw err;
+      }
       lastError = err;
     }
   }
@@ -169,24 +227,69 @@ async function recognizeWithGemini(rawPngBytes, apiKey) {
 async function recognizePngPayload(payload) {
   const rawPng = payload?.rawPng ?? payload;
   const cleanPng = payload?.cleanPng ?? rawPng;
+  const requestId = payload?.requestId;
   const config = getOcrConfig();
 
-  if (config.mode === 'ai' && config.apiKey) {
-    try {
-      return await recognizeWithGemini(rawPng, config.apiKey);
-    } catch (err) {
-      // Fall back to offline Tesseract automatically when offline or rate-limited
-      const reason = err instanceof Error ? err.message : 'AI unavailable';
-      console.warn('[Readify OCR] Gemini fallback:', reason);
-      const fallback = await recognizeWithTesseract(cleanPng);
-      return {
-        ...fallback,
-        fallbackReason: reason,
-      };
-    }
+  const controller = new AbortController();
+  if (requestId !== undefined && requestId !== null) {
+    activeOcrControllers.set(requestId, controller);
   }
 
-  return recognizeWithTesseract(cleanPng);
+  try {
+    if (config.mode === 'ai' && config.apiKey) {
+      try {
+        return await recognizeWithGemini(rawPng, config.apiKey, controller.signal);
+      } catch (err) {
+        if (controller.signal.aborted) {
+          return {
+            text: '',
+            confidence: 0,
+            engine: 'gemini',
+            cancelled: true,
+          };
+        }
+        // Fall back to offline Tesseract automatically when offline or rate-limited
+        const reason = err instanceof Error ? err.message : 'AI unavailable';
+        console.warn('[Readify OCR] Gemini fallback:', reason);
+        const fallback = await recognizeWithTesseract(cleanPng, controller.signal);
+        return {
+          ...fallback,
+          fallbackReason: reason,
+        };
+      }
+    }
+
+    return await recognizeWithTesseract(cleanPng, controller.signal);
+  } catch (err) {
+    if (controller.signal.aborted || err?.name === 'AbortError') {
+      return {
+        text: '',
+        confidence: 0,
+        engine: config.mode === 'ai' ? 'gemini' : 'offline',
+        cancelled: true,
+      };
+    }
+    throw err;
+  } finally {
+    if (requestId !== undefined && requestId !== null) {
+      activeOcrControllers.delete(requestId);
+    }
+  }
+}
+
+function cancelOcrRequest(requestId) {
+  if (requestId !== undefined && requestId !== null) {
+    const controller = activeOcrControllers.get(requestId);
+    if (controller) {
+      controller.abort(new Error('OCR cancelled by user'));
+      activeOcrControllers.delete(requestId);
+    }
+    return;
+  }
+  for (const controller of activeOcrControllers.values()) {
+    controller.abort(new Error('OCR cancelled by user'));
+  }
+  activeOcrControllers.clear();
 }
 
 async function terminateOcrWorker() {
@@ -205,5 +308,6 @@ module.exports = {
   getOcrConfig,
   saveOcrConfig,
   recognizePngPayload,
+  cancelOcrRequest,
   terminateOcrWorker,
 };

@@ -6,6 +6,7 @@ const {
   getOcrConfig,
   saveOcrConfig,
   recognizePngPayload,
+  cancelOcrRequest,
   terminateOcrWorker,
 } = require('./ocrService.cjs');
 
@@ -451,6 +452,10 @@ app.whenReady().then(() => {
 
   ipcMain.handle('ocr:recognize', async (_event, payload) => {
     return recognizePngPayload(payload);
+  });
+
+  ipcMain.handle('ocr:cancel', async (_event, requestId) => {
+    cancelOcrRequest(requestId);
   });
 
   ipcMain.handle('ocr:get-config', async () => {

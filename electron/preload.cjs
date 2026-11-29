@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   consumePendingPdf: () => ipcRenderer.invoke('file:consume-pending-pdf'),
   getSamplePdfs: () => ipcRenderer.invoke('file:list-workspace-pdfs'),
   recognizeImage: (payload) => ipcRenderer.invoke('ocr:recognize', payload),
+  cancelOcr: (requestId) => ipcRenderer.invoke('ocr:cancel', requestId),
   getOcrConfig: () => ipcRenderer.invoke('ocr:get-config'),
   saveOcrConfig: (config) => ipcRenderer.invoke('ocr:save-config', config),
   windowControl: (action) => ipcRenderer.invoke('window:control', action),

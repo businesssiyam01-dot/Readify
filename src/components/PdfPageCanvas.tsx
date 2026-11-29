@@ -59,14 +59,12 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     scale: number;
     rotation: number;
   } | null>(null);
-  const rightPressRef = useRef<{
+  const leftPressRef = useRef<{
     startX: number;
     startY: number;
     activeDrag: boolean;
     startedInOcrMode: boolean;
-    timer: ReturnType<typeof setTimeout> | null;
   } | null>(null);
-  const suppressContextMenuRef = useRef(false);
   const isPriorityRef = useRef(isPriorityPage);
   isPriorityRef.current = isPriorityPage;
 
@@ -429,50 +427,26 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     };
   };
 
-  const clearRightHoldTimer = () => {
-    if (rightPressRef.current?.timer) {
-      clearTimeout(rightPressRef.current.timer);
-      rightPressRef.current.timer = null;
-    }
-  };
-
-  useEffect(() => {
-    return () => clearRightHoldTimer();
-  }, []);
-
   const handlePageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.button !== 2) return;
+    if (e.button !== 0 || e.altKey || ocrMode) return;
     const pt = getRelativePoint(e);
-    clearRightHoldTimer();
-    suppressContextMenuRef.current = false;
-
-    const timer = setTimeout(() => {
-      if (!rightPressRef.current) return;
-      rightPressRef.current.activeDrag = true;
-      suppressContextMenuRef.current = true;
-      onActivateOcrMode();
-      setMarquee({ startX: pt.x, startY: pt.y, endX: pt.x, endY: pt.y });
-    }, 200);
-
-    rightPressRef.current = {
+    leftPressRef.current = {
       startX: pt.x,
       startY: pt.y,
       activeDrag: false,
       startedInOcrMode: ocrMode,
-      timer,
     };
   };
 
   const handlePageMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    const press = rightPressRef.current;
+    const press = leftPressRef.current;
     if (!press) return;
     const pt = getRelativePoint(e);
     const dist = Math.hypot(pt.x - press.startX, pt.y - press.startY);
 
     if (!press.activeDrag && dist >= 6) {
-      clearRightHoldTimer();
       press.activeDrag = true;
-      suppressContextMenuRef.current = true;
+      window.getSelection()?.removeAllRanges();
       onActivateOcrMode();
       setMarquee({ startX: press.startX, startY: press.startY, endX: pt.x, endY: pt.y });
     } else if (press.activeDrag) {
@@ -480,12 +454,11 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     }
   };
 
-  const finishRightDrag = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.type === 'mouseup' && e.button !== 2) return;
-    if (!rightPressRef.current) return;
-    const { activeDrag: wasActive, startedInOcrMode } = rightPressRef.current;
-    clearRightHoldTimer();
-    rightPressRef.current = null;
+  const finishLeftDrag = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.type === 'mouseup' && e.button !== 0) return;
+    if (!leftPressRef.current) return;
+    const { activeDrag: wasActive, startedInOcrMode } = leftPressRef.current;
+    leftPressRef.current = null;
 
     if (wasActive) {
       const finished = marquee;
@@ -513,7 +486,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       }
     : null;
 
-  const effectiveOcrOverlay = ocrMode && !altHeld;
+  const allowNativeTextSelect = altHeld && !normalizedMarquee;
 
   return (
     <div
@@ -523,43 +496,37 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       data-page-number={pageNumber}
       onMouseDown={handlePageMouseDown}
       onMouseMove={handlePageMouseMove}
-      onMouseUp={finishRightDrag}
-      onMouseLeave={finishRightDrag}
-      onContextMenu={(e) => {
-        if (suppressContextMenuRef.current) {
-          e.preventDefault();
-          suppressContextMenuRef.current = false;
-        }
-      }}
+      onMouseUp={finishLeftDrag}
+      onMouseLeave={finishLeftDrag}
     >
       <canvas ref={canvasRef} style={{ width: '100%', height: '100%' }} />
       <div
         ref={textLayerRef}
         className="textLayer"
-        style={{ pointerEvents: effectiveOcrOverlay ? 'none' : 'auto' }}
+        style={{ pointerEvents: allowNativeTextSelect ? 'auto' : 'none' }}
       />
-      {(effectiveOcrOverlay || normalizedMarquee) && (
+      {((ocrMode && !altHeld) || normalizedMarquee) && (
         <div
           className="ocr-overlay"
           onMouseDown={(e) => {
-            if (e.button !== 0 || e.altKey) return;
+            if (e.button !== 0 || e.altKey || leftPressRef.current) return;
             window.getSelection()?.removeAllRanges();
             const pt = getRelativePoint(e);
             setMarquee({ startX: pt.x, startY: pt.y, endX: pt.x, endY: pt.y });
           }}
           onMouseMove={(e) => {
-            if (!marquee || rightPressRef.current) return;
+            if (!marquee || leftPressRef.current) return;
             const pt = getRelativePoint(e);
             setMarquee((prev) => (prev ? { ...prev, endX: pt.x, endY: pt.y } : null));
           }}
           onMouseUp={(e) => {
-            if (e.button !== 0 || !marquee || rightPressRef.current) return;
+            if (e.button !== 0 || !marquee || leftPressRef.current) return;
             const finished = marquee;
             setMarquee(null);
             captureOcrRegion(finished).catch(() => {});
           }}
           onMouseLeave={() => {
-            if (!marquee || rightPressRef.current) return;
+            if (!marquee || leftPressRef.current) return;
             const finished = marquee;
             setMarquee(null);
             captureOcrRegion(finished).catch(() => {});
