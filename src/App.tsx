@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ScanText, UploadCloud, X } from 'lucide-react';
+import { AlertCircle, Check, Loader2, UploadCloud, X } from 'lucide-react';
 import { usePdfDocument } from './hooks/usePdfDocument';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
@@ -24,6 +24,7 @@ import type {
 } from './types/pdf';
 
 const RECENT_STORAGE_KEY = 'lumina_recent_pdfs_v1';
+const OCR_MODE_STORAGE_KEY = 'lumina_ocr_mode_v1';
 const EMPTY_MATCHES: SearchMatch[] = [];
 
 let initialPdfPromise: Promise<LoadedPdfFile | null> | null = null;
@@ -64,7 +65,29 @@ export default function App() {
   const [fileNotice, setFileNotice] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
-  const [ocrMode, setOcrMode] = useState(false);
+  const [ocrMode, setOcrMode] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(OCR_MODE_STORAGE_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [altHeld, setAltHeld] = useState(false);
+  const [ocrToast, setOcrToast] = useState<{
+    visible: boolean;
+    status: 'loading' | 'copied' | 'empty' | 'error';
+    message: string;
+    result?: {
+      text: string;
+      confidence: number;
+      engine: 'gemini' | 'offline';
+      fallbackReason?: string;
+      error: string | null;
+    };
+  } | null>(null);
+  const ocrToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const ocrCaptureSeqRef = useRef(0);
   const [ocrModal, setOcrModal] = useState<{
     open: boolean;
     loading: boolean;
@@ -737,11 +760,28 @@ export default function App() {
   }, [searchQuery, pdfDoc, searchText, jumpToPage]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(OCR_MODE_STORAGE_KEY, String(ocrMode));
+    } catch {
+      // ignore storage errors
+    }
+  }, [ocrMode]);
+
+  useEffect(() => {
+    return () => {
+      if (ocrToastTimerRef.current) clearTimeout(ocrToastTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     let altSoloPress = false;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Alt') {
-        if (!e.repeat) altSoloPress = true;
+        if (!e.repeat) {
+          altSoloPress = true;
+          setAltHeld(true);
+        }
         return;
       }
       if (altSoloPress) {
@@ -784,24 +824,33 @@ export default function App() {
       }
     };
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'Alt' && altSoloPress) {
-        altSoloPress = false;
-        if (pdfDoc && !ocrModal.open) {
-          e.preventDefault();
-          setOcrMode((v) => !v);
+      if (e.key === 'Alt') {
+        setAltHeld(false);
+        if (altSoloPress) {
+          altSoloPress = false;
+          if (pdfDoc && !ocrModal.open) {
+            e.preventDefault();
+            setOcrMode((v) => !v);
+          }
         }
       }
     };
+    const handlePointerDown = () => {
+      altSoloPress = false;
+    };
     const handleBlur = () => {
       altSoloPress = false;
+      setAltHeld(false);
     };
 
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('blur', handleBlur);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('blur', handleBlur);
     };
   }, [handleOpenDialog, pdfDoc, ocrMode, ocrModal.open, searchOpen, closeSearch, stepZoom]);
@@ -858,38 +907,76 @@ export default function App() {
     setOcrMode(false);
   }, []);
 
+  const scheduleOcrToastHide = useCallback((delayMs: number) => {
+    if (ocrToastTimerRef.current) clearTimeout(ocrToastTimerRef.current);
+    ocrToastTimerRef.current = setTimeout(() => {
+      setOcrToast(null);
+    }, delayMs);
+  }, []);
+
   const handleOcrCapture = useCallback(async (payload: OcrPayload) => {
-    setOcrMode(false);
-    setOcrModal({
-      open: true,
-      loading: true,
-      text: '',
-      confidence: 0,
-      engine: 'gemini',
-      error: null,
+    const seq = ++ocrCaptureSeqRef.current;
+    if (ocrToastTimerRef.current) clearTimeout(ocrToastTimerRef.current);
+    setOcrToast({
+      visible: true,
+      status: 'loading',
+      message: 'Recognizing text...',
     });
+
     try {
       const result = await window.electronAPI?.recognizeImage(payload);
-      setOcrModal({
-        open: true,
-        loading: false,
-        text: result?.text || '',
+      if (seq !== ocrCaptureSeqRef.current) return;
+
+      const text = result?.text || '';
+      const modalResult = {
+        text,
         confidence: result?.confidence || 0,
-        engine: result?.engine || 'offline',
+        engine: result?.engine || ('offline' as const),
         fallbackReason: result?.fallbackReason,
         error: null,
-      });
+      };
+
+      if (text.trim().length > 0) {
+        let copied = false;
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+        setOcrToast({
+          visible: true,
+          status: 'copied',
+          message: copied ? 'Copied to clipboard' : 'Text recognized',
+          result: modalResult,
+        });
+        scheduleOcrToastHide(4200);
+      } else {
+        setOcrToast({
+          visible: true,
+          status: 'empty',
+          message: 'No text detected',
+          result: modalResult,
+        });
+        scheduleOcrToastHide(3000);
+      }
     } catch (err) {
-      setOcrModal({
-        open: true,
-        loading: false,
-        text: '',
-        confidence: 0,
-        engine: 'offline',
-        error: err instanceof Error ? err.message : 'OCR failed',
+      if (seq !== ocrCaptureSeqRef.current) return;
+      const msg = err instanceof Error ? err.message : 'OCR failed';
+      setOcrToast({
+        visible: true,
+        status: 'error',
+        message: msg,
+        result: {
+          text: '',
+          confidence: 0,
+          engine: 'offline',
+          error: msg,
+        },
       });
+      scheduleOcrToastHide(5000);
     }
-  }, []);
+  }, [scheduleOcrToastHide]);
 
   const registerPageRef = useCallback((pageNum: number, el: HTMLDivElement | null) => {
     if (el) pageRefs.current.set(pageNum, el);
@@ -1070,6 +1157,7 @@ export default function App() {
                       activeMatch?.pageNumber === pageNum ? activeMatch : null
                     }
                     ocrMode={ocrMode}
+                    altHeld={altHeld}
                     onActivateOcrMode={handleActivateOcrMode}
                     onCancelOcrMode={handleCancelOcrMode}
                     onOcrCapture={handleOcrCapture}
@@ -1126,17 +1214,63 @@ export default function App() {
         />
       )}
 
-      {ocrMode && pdfDoc && (
-        <div className="ocr-banner">
-          <ScanText size={15} style={{ color: 'var(--accent)' }} />
-          <span>Drag over any text area to OCR &amp; Copy (Bengali + English)</span>
+      {ocrToast?.visible && pdfDoc && (
+        <div
+          className={`ocr-toast ocr-toast--${ocrToast.status}`}
+          role="status"
+          onMouseEnter={() => {
+            if (ocrToastTimerRef.current) clearTimeout(ocrToastTimerRef.current);
+          }}
+          onMouseLeave={() => {
+            if (ocrToast.status !== 'loading') {
+              scheduleOcrToastHide(2500);
+            }
+          }}
+        >
+          {ocrToast.status === 'loading' && (
+            <Loader2 size={14} className="ocr-toast-spin" style={{ color: 'var(--accent)' }} />
+          )}
+          {ocrToast.status === 'copied' && (
+            <Check size={14} style={{ color: '#4ade80' }} />
+          )}
+          {(ocrToast.status === 'empty' || ocrToast.status === 'error') && (
+            <AlertCircle
+              size={14}
+              style={{ color: ocrToast.status === 'error' ? '#fca5a5' : '#fbbf24' }}
+            />
+          )}
+          <span>{ocrToast.message}</span>
+          {ocrToast.result && (
+            <button
+              className="ocr-toast-action"
+              onClick={() => {
+                const res = ocrToast.result!;
+                if (ocrToastTimerRef.current) clearTimeout(ocrToastTimerRef.current);
+                setOcrToast(null);
+                setOcrModal({
+                  open: true,
+                  loading: false,
+                  text: res.text,
+                  confidence: res.confidence,
+                  engine: res.engine,
+                  fallbackReason: res.fallbackReason,
+                  error: res.error,
+                });
+              }}
+            >
+              {ocrToast.status === 'error' ? 'Details' : 'View / Edit'}
+            </button>
+          )}
           <button
             className="glass-btn icon-only"
-            style={{ width: 24, height: 24 }}
-            onClick={() => setOcrMode(false)}
-            title="Exit OCR Mode (Esc)"
+            style={{ width: 22, height: 22 }}
+            onClick={() => {
+              if (ocrToastTimerRef.current) clearTimeout(ocrToastTimerRef.current);
+              setOcrToast(null);
+            }}
+            title="Dismiss"
           >
-            <X size={13} />
+            <X size={12} />
           </button>
         </div>
       )}

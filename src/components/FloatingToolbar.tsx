@@ -169,7 +169,11 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
       <button
         className={`glass-btn ${ocrMode ? 'active' : ''}`}
         onClick={onToggleOcrMode}
-        title="OCR Scan Area (Alt • Ctrl+Shift+O • Right-Drag)"
+        title={
+          ocrMode
+            ? 'OCR Select Active (Hold Alt + Drag for Text • Tap Alt or Ctrl+Shift+O to switch)'
+            : 'Switch to OCR Select (Alt • Ctrl+Shift+O • Right-Drag)'
+        }
         style={{ padding: '0 10px', gap: 5 }}
       >
         <ScanText size={15} />

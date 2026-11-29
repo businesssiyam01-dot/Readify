@@ -12,6 +12,7 @@ interface PdfPageCanvasProps {
   pageMatches: SearchMatch[];
   activeMatch: SearchMatch | null;
   ocrMode: boolean;
+  altHeld?: boolean;
   onActivateOcrMode: () => void;
   onCancelOcrMode?: () => void;
   onOcrCapture: (payload: OcrPayload) => void;
@@ -36,6 +37,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   pageMatches,
   activeMatch,
   ocrMode,
+  altHeld = false,
   onActivateOcrMode,
   onCancelOcrMode,
   onOcrCapture,
@@ -511,6 +513,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       }
     : null;
 
+  const effectiveOcrOverlay = ocrMode && !altHeld;
+
   return (
     <div
       ref={containerRef}
@@ -522,7 +526,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       onMouseUp={finishRightDrag}
       onMouseLeave={finishRightDrag}
       onContextMenu={(e) => {
-        if (suppressContextMenuRef.current || ocrMode) {
+        if (suppressContextMenuRef.current) {
           e.preventDefault();
           suppressContextMenuRef.current = false;
         }
@@ -532,13 +536,14 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       <div
         ref={textLayerRef}
         className="textLayer"
-        style={{ pointerEvents: ocrMode ? 'none' : 'auto' }}
+        style={{ pointerEvents: effectiveOcrOverlay ? 'none' : 'auto' }}
       />
-      {(ocrMode || normalizedMarquee) && (
+      {(effectiveOcrOverlay || normalizedMarquee) && (
         <div
           className="ocr-overlay"
           onMouseDown={(e) => {
-            if (e.button !== 0) return;
+            if (e.button !== 0 || e.altKey) return;
+            window.getSelection()?.removeAllRanges();
             const pt = getRelativePoint(e);
             setMarquee({ startX: pt.x, startY: pt.y, endX: pt.x, endY: pt.y });
           }}
