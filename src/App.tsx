@@ -737,8 +737,23 @@ export default function App() {
   }, [searchQuery, pdfDoc, searchText, jumpToPage]);
 
   useEffect(() => {
+    let altSoloPress = false;
+
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
+      if (e.key === 'Alt') {
+        if (!e.repeat) altSoloPress = true;
+        return;
+      }
+      if (altSoloPress) {
+        altSoloPress = false;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
+        if (pdfDoc) {
+          e.preventDefault();
+          setOcrMode((v) => !v);
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         handleOpenDialog();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
@@ -768,8 +783,27 @@ export default function App() {
         }
       }
     };
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Alt' && altSoloPress) {
+        altSoloPress = false;
+        if (pdfDoc && !ocrModal.open) {
+          e.preventDefault();
+          setOcrMode((v) => !v);
+        }
+      }
+    };
+    const handleBlur = () => {
+      altSoloPress = false;
+    };
+
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleBlur);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleBlur);
+    };
   }, [handleOpenDialog, pdfDoc, ocrMode, ocrModal.open, searchOpen, closeSearch, stepZoom]);
 
   // Smooth Precision Trackpad Pinch-to-Zoom & Ctrl+Mouse Wheel Zoom

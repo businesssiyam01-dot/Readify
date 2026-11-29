@@ -111,9 +111,12 @@ export const OcrResultModal: React.FC<OcrResultModalProps> = ({
                 OCR Text Extraction
               </div>
               {!loading && !error && (
-                <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 1 }}>
+                <div
+                  style={{ fontSize: 11, color: '#94a3b8', marginTop: 1 }}
+                  title={fallbackReason || undefined}
+                >
                   {engine === 'gemini' ? 'Gemini Vision AI' : 'Offline Tesseract'}
-                  {fallbackReason ? ' (AI fallback)' : ''}
+                  {fallbackReason ? ` (AI fallback: ${fallbackReason})` : ''}
                 </div>
               )}
             </div>

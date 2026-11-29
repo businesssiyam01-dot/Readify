@@ -176,10 +176,12 @@ async function recognizePngPayload(payload) {
       return await recognizeWithGemini(rawPng, config.apiKey);
     } catch (err) {
       // Fall back to offline Tesseract automatically when offline or rate-limited
+      const reason = err instanceof Error ? err.message : 'AI unavailable';
+      console.warn('[Readify OCR] Gemini fallback:', reason);
       const fallback = await recognizeWithTesseract(cleanPng);
       return {
         ...fallback,
-        fallbackReason: err instanceof Error ? err.message : 'AI unavailable',
+        fallbackReason: reason,
       };
     }
   }
