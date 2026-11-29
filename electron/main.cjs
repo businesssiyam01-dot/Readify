@@ -189,6 +189,7 @@ function createWindow() {
   const initialHeight = Math.max(initialMin.minHeight, Math.min(820, primaryWorkArea.height));
 
   mainWindow = new BrowserWindow({
+    title: 'Readify',
     width: initialWidth,
     height: initialHeight,
     minWidth: initialMin.minWidth,
@@ -315,8 +316,34 @@ function createWindow() {
   });
 }
 
+function migrateLegacyOcrConfig() {
+  try {
+    const newDir = app.getPath('userData');
+    const newCfg = path.join(newDir, 'ocr-config.json');
+    if (fs.existsSync(newCfg)) return;
+
+    const legacyDirs = [
+      path.join(app.getPath('appData'), 'glass-pdf-reader'),
+      path.join(app.getPath('appData'), 'readify'),
+    ];
+    for (const oldDir of legacyDirs) {
+      if (oldDir === newDir) continue;
+      const oldCfg = path.join(oldDir, 'ocr-config.json');
+      if (fs.existsSync(oldCfg)) {
+        fs.mkdirSync(newDir, { recursive: true });
+        fs.copyFileSync(oldCfg, newCfg);
+        break;
+      }
+    }
+  } catch {
+    // Ignore migration errors
+  }
+}
+
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
+  app.setName('Readify');
+  migrateLegacyOcrConfig();
   Menu.setApplicationMenu(null);
   ipcMain.handle('dialog:open-pdf', async () => {
     if (!mainWindow) return null;

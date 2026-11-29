@@ -40,7 +40,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
               <Sparkles size={13} />
               <span>Windows 11 Desktop Acrylic Glass</span>
             </div>
-            <h1 className="welcome-title">LuminaPDF Reader</h1>
+            <h1 className="welcome-title">Readify</h1>
             <p className="welcome-sub">
               Modern glassmorphism PDF studio with real-time desktop background blur.
               Move this window over your wallpaper or apps to see the live frosted glass effect.

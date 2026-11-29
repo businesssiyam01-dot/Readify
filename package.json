@@ -1,7 +1,7 @@
 {
-  "name": "glass-pdf-reader",
+  "name": "readify",
   "version": "1.0.0",
-  "description": "Modern Glassmorphism PDF Reader with native Windows desktop background blur",
+  "description": "Readify — Modern Glassmorphism PDF Reader with native Windows desktop background blur",
   "main": "electron/main.cjs",
   "scripts": {
     "start": "vite build && electron . --prod",
