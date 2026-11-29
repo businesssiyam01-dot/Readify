@@ -214,7 +214,11 @@ function createWindow() {
   });
 
   applyDwmWindowAttributes(mainWindow);
-  mainWindow.webContents.setVisualZoomLevelLimits(1, 1).catch(() => {});
+  try {
+    mainWindow.webContents.setVisualZoomLevelLimits(1, 1);
+  } catch {
+    // Ignore if unsupported
+  }
 
   let appliedMinWidth = initialMin.minWidth;
   let appliedMinHeight = initialMin.minHeight;
@@ -415,6 +419,9 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+}).catch((err) => {
+  console.error('Startup failed:', err);
+  app.quit();
 });
 
 app.on('window-all-closed', () => {
