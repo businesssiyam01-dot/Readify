@@ -185,8 +185,14 @@ function createWindow() {
 
   const primaryWorkArea = screen.getPrimaryDisplay().workArea;
   const initialMin = getMinWindowSizeForWorkArea(primaryWorkArea);
-  const initialWidth = Math.max(initialMin.minWidth, Math.min(1260, primaryWorkArea.width));
-  const initialHeight = Math.max(initialMin.minHeight, Math.min(820, primaryWorkArea.height));
+  const initialWidth = Math.max(
+    initialMin.minWidth,
+    Math.min(1260, Math.round(primaryWorkArea.width * 0.68))
+  );
+  const initialHeight = Math.max(
+    initialMin.minHeight,
+    Math.min(820, Math.round(primaryWorkArea.height * 0.79))
+  );
 
   const disableGpu = process.argv.includes('--disable-gpu');
 
