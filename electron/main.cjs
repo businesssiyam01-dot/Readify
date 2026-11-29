@@ -188,6 +188,8 @@ function createWindow() {
   const initialWidth = Math.max(initialMin.minWidth, Math.min(1260, primaryWorkArea.width));
   const initialHeight = Math.max(initialMin.minHeight, Math.min(820, primaryWorkArea.height));
 
+  const disableGpu = process.argv.includes('--disable-gpu');
+
   mainWindow = new BrowserWindow({
     title: 'Readify',
     width: initialWidth,
@@ -201,8 +203,9 @@ function createWindow() {
       height: 46,
     },
     transparent: false,
-    backgroundColor: '#00000000',
-    backgroundMaterial: process.platform === 'win32' ? 'acrylic' : undefined,
+    backgroundColor: disableGpu ? '#0f172a' : '#00000000',
+    backgroundMaterial:
+      process.platform === 'win32' && !disableGpu ? 'acrylic' : undefined,
     roundedCorners: true,
     show: false,
     webPreferences: {
@@ -261,21 +264,72 @@ function createWindow() {
     process.env.ELECTRON_START_MODE === 'prod' ||
     process.argv.includes('--prod');
 
+  const showWindowSafely = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    applyDwmWindowAttributes(mainWindow);
+    syncWindowMinimumSize();
+    if (!mainWindow.isVisible()) {
+      mainWindow.show();
+    }
+    applyDwmWindowAttributes(mainWindow);
+  };
+
+  let readyToShowFallbackTimer = setTimeout(() => {
+    readyToShowFallbackTimer = null;
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      console.warn('[Readify] ready-to-show timed out; forcing window visible.');
+      showWindowSafely();
+    }
+  }, 3000);
+
   if (!isProdMode) {
     mainWindow.loadURL(devServerUrl).catch(() => {
       if (fs.existsSync(distIndexPath)) {
-        mainWindow.loadFile(distIndexPath);
+        mainWindow.loadFile(distIndexPath).catch((err) => {
+          console.error('[Readify] Failed to load dist/index.html:', err);
+        });
       }
     });
   } else {
-    mainWindow.loadFile(distIndexPath);
+    mainWindow.loadFile(distIndexPath).catch((err) => {
+      console.error('[Readify] Failed to load dist/index.html:', err);
+    });
   }
 
   mainWindow.once('ready-to-show', () => {
-    applyDwmWindowAttributes(mainWindow);
-    syncWindowMinimumSize();
-    mainWindow.show();
-    applyDwmWindowAttributes(mainWindow);
+    if (readyToShowFallbackTimer) {
+      clearTimeout(readyToShowFallbackTimer);
+      readyToShowFallbackTimer = null;
+    }
+    showWindowSafely();
+  });
+
+  mainWindow.webContents.once('did-finish-load', () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+          if (readyToShowFallbackTimer) {
+            clearTimeout(readyToShowFallbackTimer);
+            readyToShowFallbackTimer = null;
+          }
+          showWindowSafely();
+        }
+      }, 250);
+    }
+  });
+
+  mainWindow.webContents.on(
+    'did-fail-load',
+    (_event, errorCode, errorDescription, validatedURL) => {
+      console.error(
+        `[Readify] Renderer failed to load (${errorCode}): ${errorDescription} [${validatedURL}]`
+      );
+      showWindowSafely();
+    }
+  );
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    console.error('[Readify] Renderer process gone:', details);
   });
 
   const emitState = () => {
@@ -308,6 +362,10 @@ function createWindow() {
   });
 
   mainWindow.on('closed', () => {
+    if (readyToShowFallbackTimer) {
+      clearTimeout(readyToShowFallbackTimer);
+      readyToShowFallbackTimer = null;
+    }
     if (clampSizeTimer) {
       clearTimeout(clampSizeTimer);
       clampSizeTimer = null;
@@ -422,6 +480,10 @@ app.whenReady().then(() => {
 }).catch((err) => {
   console.error('Startup failed:', err);
   app.quit();
+});
+
+app.on('child-process-gone', (_event, details) => {
+  console.error('[Readify] Child process gone:', details);
 });
 
 app.on('window-all-closed', () => {
