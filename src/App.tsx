@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { AlertCircle, Check, Loader2, UploadCloud, X } from 'lucide-react';
 import { usePdfDocument } from './hooks/usePdfDocument';
 import { TitleBar } from './components/TitleBar';
-import { Sidebar } from './components/Sidebar';
+import { Sidebar, SIDEBAR_WIDTH } from './components/Sidebar';
 import { PdfPageCanvas } from './components/PdfPageCanvas';
 import { FloatingToolbar } from './components/FloatingToolbar';
 import { SearchBar } from './components/SearchBar';
@@ -110,6 +110,9 @@ export default function App() {
   const suppressAnchorUntilRef = useRef<number>(0);
   const toolbarPinnedRef = useRef({ hovered: false, focused: false });
   const toolbarHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toolbarVisibleRef = useRef(true);
+  toolbarVisibleRef.current = toolbarVisible;
+  const lastToolbarScheduleRef = useRef(0);
   const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
 
   const [defaultPageSize, setDefaultPageSize] = useState<{ width: number; height: number }>({
@@ -171,8 +174,17 @@ export default function App() {
   }, []);
 
   const revealToolbar = useCallback(() => {
-    setToolbarVisible(true);
-    scheduleToolbarHide();
+    const now = performance.now();
+    if (!toolbarVisibleRef.current) {
+      setToolbarVisible(true);
+      lastToolbarScheduleRef.current = now;
+      scheduleToolbarHide();
+      return;
+    }
+    if (now - lastToolbarScheduleRef.current >= 250) {
+      lastToolbarScheduleRef.current = now;
+      scheduleToolbarHide();
+    }
   }, [scheduleToolbarHide]);
 
   useEffect(() => {
@@ -417,7 +429,7 @@ export default function App() {
       const pageNum = Math.max(1, Math.min(pdfDoc.numPages, latestStateRef.current.currentPage));
       const page = await pdfDoc.getPage(pageNum);
       const rawViewport = page.getViewport({ scale: 1, rotation });
-      const targetViewportW = Math.max(300, workspaceEl.clientWidth - (sidebarOpen ? 248 : 0));
+      const targetViewportW = Math.max(300, workspaceEl.clientWidth - (sidebarOpen ? SIDEBAR_WIDTH : 0));
       const availableW = Math.max(300, targetViewportW - 72);
       const availableH = Math.max(300, viewportEl.clientHeight - 132);
 
@@ -511,11 +523,19 @@ export default function App() {
   }, [pdfDoc, fitMode, rotation, sidebarOpen, recalculateFitScale]);
 
   useEffect(() => {
+    let resizeRaf = 0;
     const onResize = () => {
-      if (fitMode !== 'custom') recalculateFitScale(fitMode);
+      if (fitMode === 'custom' || resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        recalculateFitScale(fitMode);
+      });
     };
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
+    };
   }, [fitMode, recalculateFitScale]);
 
   const jumpToPage = useCallback(
@@ -682,6 +702,7 @@ export default function App() {
 
     let timer: ReturnType<typeof setTimeout> | null = null;
     let rafId = 0;
+    let lastPageSyncAt = 0;
 
     const cancelProgrammaticGuard = (e?: Event) => {
       if (e && 'ctrlKey' in e && ((e as WheelEvent).ctrlKey || (e as WheelEvent).metaKey)) {
@@ -693,15 +714,17 @@ export default function App() {
 
     const onScroll = () => {
       if (pendingRestoreRef.current) return;
-      if (!rafId) {
+      const now = performance.now();
+      if (!rafId && now - lastPageSyncAt >= 90) {
         rafId = requestAnimationFrame(() => {
           rafId = 0;
+          lastPageSyncAt = performance.now();
           updateCurrentPageFromScroll();
-          captureScrollAnchor();
         });
       }
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
+        updateCurrentPageFromScroll();
         flushReadingState();
       }, 180);
     };
@@ -718,7 +741,7 @@ export default function App() {
       if (rafId) cancelAnimationFrame(rafId);
       if (timer) clearTimeout(timer);
     };
-  }, [loadedFile, pdfDoc, flushReadingState, updateCurrentPageFromScroll, captureScrollAnchor]);
+  }, [loadedFile, pdfDoc, flushReadingState, updateCurrentPageFromScroll]);
 
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -1189,7 +1212,6 @@ export default function App() {
                     pdfDoc={pdfDoc}
                     pageNumber={pageNum}
                     defaultPageSize={defaultPageSize}
-                    isPriorityPage={Math.abs(pageNum - currentPage) <= 1}
                     scale={scale}
                     rotation={rotation}
                     pageMatches={searchMatchesByPage.get(pageNum) ?? EMPTY_MATCHES}

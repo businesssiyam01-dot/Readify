@@ -106,11 +106,20 @@ app.on('open-file', (event, filePath) => {
   }
 });
 
+let cachedDwmSetWindowAttribute = null;
+function getDwmSetWindowAttribute() {
+  if (cachedDwmSetWindowAttribute) return cachedDwmSetWindowAttribute;
+  const dwmapi = koffi.load('dwmapi.dll');
+  cachedDwmSetWindowAttribute = dwmapi.func(
+    'long __stdcall DwmSetWindowAttribute(intptr hwnd, uint32 dwAttribute, uint32 *pvAttribute, uint32 cbAttribute)'
+  );
+  return cachedDwmSetWindowAttribute;
+}
+
 function applyDwmWindowAttributes(win) {
   if (process.platform !== 'win32' || !win || win.isDestroyed()) return;
   try {
-    const dwmapi = koffi.load('dwmapi.dll');
-    const DwmSetWindowAttribute = dwmapi.func('long __stdcall DwmSetWindowAttribute(intptr hwnd, uint32 dwAttribute, uint32 *pvAttribute, uint32 cbAttribute)');
+    const DwmSetWindowAttribute = getDwmSetWindowAttribute();
     const hwnd = win.getNativeWindowHandle().readBigInt64LE(0);
 
     const disableTransitions = [0];

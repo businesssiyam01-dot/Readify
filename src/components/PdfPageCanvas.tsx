@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import type { OcrPayload, SearchMatch } from '../types/pdf';
+import { schedulePdfRender } from '../utils/renderQueue';
 
 interface PdfPageCanvasProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
@@ -52,23 +53,37 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   const [renderScale, setRenderScale] = useState(scale);
   const [isNearViewport, setIsNearViewport] = useState(false);
   const [isWithinCacheWindow, setIsWithinCacheWindow] = useState(false);
+  const [hasBitmap, setHasBitmap] = useState(false);
+  const [renderVersion, setRenderVersion] = useState(0);
   const [textVersion, setTextVersion] = useState(0);
   const [marquee, setMarquee] = useState<SelectionRect | null>(null);
   const lastRenderedRef = useRef<{
     pdfDoc: pdfjsLib.PDFDocumentProxy;
     scale: number;
     rotation: number;
+    dpr: number;
   } | null>(null);
+  const cachedPageRef = useRef<{
+    pdfDoc: pdfjsLib.PDFDocumentProxy;
+    page: pdfjsLib.PDFPageProxy;
+  } | null>(null);
+  const textBuiltForRef = useRef<{
+    pdfDoc: pdfjsLib.PDFDocumentProxy;
+    scale: number;
+    rotation: number;
+  } | null>(null);
+  const isInViewportRef = useRef(isPriorityPage);
+  const isNearBufferRef = useRef(isPriorityPage);
   const leftPressRef = useRef<{
     startX: number;
     startY: number;
     activeDrag: boolean;
     startedInOcrMode: boolean;
   } | null>(null);
-  const isPriorityRef = useRef(isPriorityPage);
-  isPriorityRef.current = isPriorityPage;
 
   const activeSize = baseSize ?? defaultPageSize;
+  const activeSizeRef = useRef(activeSize);
+  activeSizeRef.current = activeSize;
   const dimensions = {
     width: Math.floor(activeSize.width * scale),
     height: Math.floor(activeSize.height * scale),
@@ -81,7 +96,17 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
 
   useEffect(() => {
     setBaseSize(null);
+    setHasBitmap(false);
     lastRenderedRef.current = null;
+    textBuiltForRef.current = null;
+    if (cachedPageRef.current && cachedPageRef.current.pdfDoc !== pdfDoc) {
+      try {
+        cachedPageRef.current.page.cleanup();
+      } catch {
+        // Ignore cleanup errors
+      }
+      cachedPageRef.current = null;
+    }
   }, [pdfDoc, rotation]);
 
   const prevPdfDocRef = useRef(pdfDoc);
@@ -103,6 +128,28 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     const el = containerRef.current;
     if (!el) return;
 
+    const activeViewportObserver = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        isInViewportRef.current = entry.isIntersecting;
+      },
+      {
+        rootMargin: '180px 0px',
+      }
+    );
+
+    const nearBufferObserver = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        isNearBufferRef.current = entry.isIntersecting;
+      },
+      {
+        rootMargin: '1400px 0px',
+      }
+    );
+
     const visibilityObserver = new IntersectionObserver(
       (entries) => {
         const entry = entries[0];
@@ -110,7 +157,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
         setIsNearViewport(entry.isIntersecting);
       },
       {
-        rootMargin: '1100px 0px',
+        rootMargin: '5500px 0px',
       }
     );
 
@@ -133,14 +180,18 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
         setIsWithinCacheWindow(entry.isIntersecting);
       },
       {
-        rootMargin: '3000px 0px',
+        rootMargin: '10000px 0px',
       }
     );
 
+    activeViewportObserver.observe(el);
+    nearBufferObserver.observe(el);
     visibilityObserver.observe(el);
     pageTrackingObserver.observe(el);
     cacheObserver.observe(el);
     return () => {
+      activeViewportObserver.disconnect();
+      nearBufferObserver.disconnect();
       visibilityObserver.disconnect();
       pageTrackingObserver.disconnect();
       cacheObserver.disconnect();
@@ -160,8 +211,18 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     if (textLayerDiv) {
       textLayerDiv.replaceChildren();
     }
+    setHasBitmap(false);
     textDivsRef.current = [];
     lastRenderedRef.current = null;
+    textBuiltForRef.current = null;
+    if (cachedPageRef.current) {
+      try {
+        cachedPageRef.current.page.cleanup();
+      } catch {
+        // Ignore cleanup errors
+      }
+      cachedPageRef.current = null;
+    }
   }, [isWithinCacheWindow, isNearViewport]);
 
   // Smooth PDF.js selection behavior across blank gaps
@@ -187,24 +248,38 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   useEffect(() => {
     if (!isNearViewport) return;
 
+    const estW = Math.max(1, activeSizeRef.current.width * renderScale);
+    const estH = Math.max(1, activeSizeRef.current.height * renderScale);
+    const rawDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const fullDpr = Math.max(1, Math.min(rawDpr, Math.sqrt(3_600_000 / (estW * estH))));
+
     const last = lastRenderedRef.current;
-    if (
+    const matchesDocScaleRot =
       last &&
       last.pdfDoc === pdfDoc &&
       last.scale === renderScale &&
-      last.rotation === rotation
-    ) {
+      last.rotation === rotation;
+
+    if (matchesDocScaleRot && last.dpr >= fullDpr - 0.01) {
       return;
     }
 
+    const isUpgradePass = Boolean(matchesDocScaleRot && fullDpr > 1.05);
+
     let cancelled = false;
     let renderTask: pdfjsLib.RenderTask | null = null;
-    let textLayerInstance: pdfjsLib.TextLayer | null = null;
     let delayTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelQueuedRender: (() => void) | null = null;
 
     async function renderPage() {
-      const page = await pdfDoc.getPage(pageNumber);
-      if (cancelled) return;
+      let page: pdfjsLib.PDFPageProxy;
+      if (cachedPageRef.current && cachedPageRef.current.pdfDoc === pdfDoc) {
+        page = cachedPageRef.current.page;
+      } else {
+        page = await pdfDoc.getPage(pageNumber);
+        if (cancelled) return;
+        cachedPageRef.current = { pdfDoc, page };
+      }
 
       const unitViewport = page.getViewport({ scale: 1, rotation });
       setBaseSize((prev) => {
@@ -220,37 +295,154 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
 
       const viewport = page.getViewport({ scale: renderScale, rotation });
       const canvas = canvasRef.current;
-      const textLayerDiv = textLayerRef.current;
-      if (!canvas || !textLayerDiv) return;
+      if (!canvas) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const exactFullDpr = Math.max(
+        1,
+        Math.min(rawDpr, Math.sqrt(3_600_000 / Math.max(1, viewport.width * viewport.height)))
+      );
+      const effectiveDpr = isUpgradePass ? exactFullDpr : exactFullDpr > 1.05 ? 1 : exactFullDpr;
 
-      // Render onto an offscreen canvas first so the visible slide never flashes blank/black
-      const offscreen = document.createElement('canvas');
-      offscreen.width = Math.floor(viewport.width * dpr);
-      offscreen.height = Math.floor(viewport.height * dpr);
-      const offCtx = offscreen.getContext('2d');
-      if (!offCtx) return;
-      offCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const targetW = Math.floor(viewport.width * effectiveDpr);
+      const targetH = Math.floor(viewport.height * effectiveDpr);
+      const hasExistingBitmap =
+        canvas.width > 0 && canvas.height > 0 && lastRenderedRef.current !== null;
 
-      renderTask = page.render({ canvasContext: offCtx, viewport });
-      await renderTask.promise;
-      if (cancelled) {
+      if (hasExistingBitmap) {
+        // Double-buffer re-renders (HiDPI upgrade / zoom / rotate) so the page never flashes
+        const offscreen = document.createElement('canvas');
+        offscreen.width = targetW;
+        offscreen.height = targetH;
+        const offCtx = offscreen.getContext('2d');
+        if (!offCtx) return;
+        offCtx.setTransform(effectiveDpr, 0, 0, effectiveDpr, 0, 0);
+
+        renderTask = page.render({ canvasContext: offCtx, viewport });
+        await renderTask.promise;
+        if (cancelled) {
+          offscreen.width = 0;
+          offscreen.height = 0;
+          return;
+        }
+
+        canvas.width = targetW;
+        canvas.height = targetH;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.drawImage(offscreen, 0, 0);
         offscreen.width = 0;
         offscreen.height = 0;
-        return;
+      } else {
+        canvas.width = targetW;
+        canvas.height = targetH;
+        ctx.setTransform(effectiveDpr, 0, 0, effectiveDpr, 0, 0);
+
+        renderTask = page.render({ canvasContext: ctx, viewport });
+        await renderTask.promise;
+        if (cancelled) return;
       }
 
-      canvas.width = offscreen.width;
-      canvas.height = offscreen.height;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.drawImage(offscreen, 0, 0);
-      offscreen.width = 0;
-      offscreen.height = 0;
+      lastRenderedRef.current = {
+        pdfDoc,
+        scale: renderScale,
+        rotation,
+        dpr: effectiveDpr,
+      };
+      setHasBitmap(true);
+      setRenderVersion((v) => v + 1);
+    }
 
-      // Render official PDF.js TextLayer for accurate Unicode/Bengali selection
+    const startQueuedRender = () => {
+      if (cancelled) return;
+      const priority = isUpgradePass
+        ? isInViewportRef.current
+          ? 2
+          : 4
+        : isInViewportRef.current
+          ? 0
+          : isNearBufferRef.current
+            ? 1
+            : 3;
+      cancelQueuedRender = schedulePdfRender(priority, () =>
+        cancelled ? Promise.resolve() : renderPage()
+      );
+    };
+
+    if (!isUpgradePass && isInViewportRef.current) {
+      startQueuedRender();
+    } else {
+      const delayMs = isUpgradePass
+        ? isInViewportRef.current
+          ? 140
+          : 360
+        : isNearBufferRef.current
+          ? 20
+          : 80;
+      delayTimer = setTimeout(() => {
+        delayTimer = null;
+        startQueuedRender();
+      }, delayMs);
+    }
+
+    return () => {
+      cancelled = true;
+      if (delayTimer) clearTimeout(delayTimer);
+      cancelQueuedRender?.();
+      renderTask?.cancel();
+    };
+  }, [
+    pdfDoc,
+    pageNumber,
+    renderScale,
+    rotation,
+    isNearViewport,
+    renderVersion,
+  ]);
+
+  // Build TextLayer lazily after canvas paint so scrolling stays fast; build immediately when needed
+  useEffect(() => {
+    if (!isNearViewport) return;
+    const rendered = lastRenderedRef.current;
+    if (
+      !rendered ||
+      rendered.pdfDoc !== pdfDoc ||
+      rendered.scale !== renderScale ||
+      rendered.rotation !== rotation
+    ) {
+      return;
+    }
+
+    const built = textBuiltForRef.current;
+    if (
+      built &&
+      built.pdfDoc === pdfDoc &&
+      built.scale === renderScale &&
+      built.rotation === rotation
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    let textLayerInstance: pdfjsLib.TextLayer | null = null;
+    let idleHandle: number | null = null;
+    let timerHandle: ReturnType<typeof setTimeout> | null = null;
+
+    const buildTextLayer = async () => {
+      if (cancelled) return;
+      let page: pdfjsLib.PDFPageProxy;
+      if (cachedPageRef.current && cachedPageRef.current.pdfDoc === pdfDoc) {
+        page = cachedPageRef.current.page;
+      } else {
+        page = await pdfDoc.getPage(pageNumber);
+        if (cancelled) return;
+        cachedPageRef.current = { pdfDoc, page };
+      }
+
+      const textLayerDiv = textLayerRef.current;
+      if (!textLayerDiv) return;
+
+      const viewport = page.getViewport({ scale: renderScale, rotation });
       textLayerDiv.replaceChildren();
       textDivsRef.current = [];
       textLayerDiv.style.setProperty('--scale-factor', String(viewport.scale));
@@ -270,26 +462,39 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       textLayerDiv.appendChild(endOfContent);
 
       textDivsRef.current = textLayerInstance.textDivs;
-      lastRenderedRef.current = { pdfDoc, scale: renderScale, rotation };
+      textBuiltForRef.current = { pdfDoc, scale: renderScale, rotation };
       setTextVersion((v) => v + 1);
-    }
+    };
 
-    // Brief debounce skips pages swept past during rapid 1->700->200 scrollbar drags
-    const delayMs = isPriorityRef.current ? 16 : 60;
-    delayTimer = setTimeout(() => {
-      delayTimer = null;
-      if (!cancelled) {
-        renderPage().catch(() => {});
-      }
-    }, delayMs);
+    const needsImmediateText = altHeld || pageMatches.length > 0;
+    if (needsImmediateText) {
+      buildTextLayer().catch(() => {});
+    } else {
+      timerHandle = setTimeout(() => {
+        timerHandle = null;
+        if (typeof window.requestIdleCallback === 'function') {
+          idleHandle = window.requestIdleCallback(
+            () => {
+              idleHandle = null;
+              buildTextLayer().catch(() => {});
+            },
+            { timeout: 450 }
+          );
+        } else {
+          buildTextLayer().catch(() => {});
+        }
+      }, 280);
+    }
 
     return () => {
       cancelled = true;
-      if (delayTimer) clearTimeout(delayTimer);
-      renderTask?.cancel();
+      if (idleHandle !== null && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleHandle);
+      }
+      if (timerHandle !== null) clearTimeout(timerHandle);
       textLayerInstance?.cancel();
     };
-  }, [pdfDoc, pageNumber, renderScale, rotation, isNearViewport]);
+  }, [pdfDoc, pageNumber, renderScale, rotation, isNearViewport, renderVersion, altHeld, pageMatches.length]);
 
   // Apply normalized search highlights across fragmented PDF.js TextLayer spans
   useEffect(() => {
@@ -499,7 +704,15 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       onMouseUp={finishLeftDrag}
       onMouseLeave={finishLeftDrag}
     >
-      <canvas ref={canvasRef} style={{ width: '100%', height: '100%' }} />
+      <canvas
+        ref={canvasRef}
+        style={{
+          width: '100%',
+          height: '100%',
+          opacity: hasBitmap ? 1 : 0,
+          transition: 'opacity 90ms ease',
+        }}
+      />
       <div
         ref={textLayerRef}
         className="textLayer"

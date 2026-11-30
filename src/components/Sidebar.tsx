@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import type * as pdfjsLib from 'pdfjs-dist';
 import { BookOpen, Layers, ChevronRight } from 'lucide-react';
 import type { OutlineNode } from '../types/pdf';
+import { schedulePdfRender } from '../utils/renderQueue';
 
 interface SidebarProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
@@ -22,8 +23,9 @@ interface ThumbnailItemProps {
   onRendered?: (pageNumber: number) => void;
 }
 
-const THUMB_TARGET_WIDTH = 194;
-const DEFAULT_THUMB_HEIGHT = 251;
+export const SIDEBAR_WIDTH = 192;
+const THUMB_TARGET_WIDTH = 144;
+const DEFAULT_THUMB_HEIGHT = 186;
 
 const ThumbnailItem: React.FC<ThumbnailItemProps> = React.memo(({
   pdfDoc,
@@ -82,43 +84,41 @@ const ThumbnailItem: React.FC<ThumbnailItemProps> = React.memo(({
 
     let cancelled = false;
     let renderTask: pdfjsLib.RenderTask | null = null;
+    let cancelQueuedRender: (() => void) | null = null;
 
     const timer = setTimeout(() => {
-      pdfDoc
-        .getPage(pageNumber)
-        .then((page) => {
-          if (cancelled) return;
-          const baseViewport = page.getViewport({ scale: 1 });
-          const scale = THUMB_TARGET_WIDTH / baseViewport.width;
-          const viewport = page.getViewport({ scale });
-          const canvas = canvasRef.current;
-          if (!canvas) return;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) return;
+      cancelQueuedRender = schedulePdfRender(2, async () => {
+        if (cancelled) return;
+        const page = await pdfDoc.getPage(pageNumber);
+        if (cancelled) return;
+        const baseViewport = page.getViewport({ scale: 1 });
+        const scale = THUMB_TARGET_WIDTH / baseViewport.width;
+        const viewport = page.getViewport({ scale });
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
 
-          const dpr = Math.min(window.devicePixelRatio || 1, 2);
-          canvas.width = Math.floor(viewport.width * dpr);
-          canvas.height = Math.floor(viewport.height * dpr);
-          canvas.style.width = `${Math.floor(viewport.width)}px`;
-          canvas.style.height = `${Math.floor(viewport.height)}px`;
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+        canvas.width = Math.floor(viewport.width * dpr);
+        canvas.height = Math.floor(viewport.height * dpr);
+        canvas.style.width = `${Math.floor(viewport.width)}px`;
+        canvas.style.height = `${Math.floor(viewport.height)}px`;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-          renderTask = page.render({ canvasContext: ctx, viewport });
-          renderTask.promise
-            .then(() => {
-              if (!cancelled) {
-                setRendered(true);
-                onRendered?.(pageNumber);
-              }
-            })
-            .catch(() => {});
-        })
-        .catch(() => {});
+        renderTask = page.render({ canvasContext: ctx, viewport });
+        await renderTask.promise;
+        if (!cancelled) {
+          setRendered(true);
+          onRendered?.(pageNumber);
+        }
+      });
     }, isActiveRef.current ? 30 : 90);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      cancelQueuedRender?.();
       renderTask?.cancel();
     };
   }, [pdfDoc, pageNumber, rendered, isNearViewport, onRendered]);
