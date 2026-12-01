@@ -32,11 +32,15 @@ export const OcrResultModal: React.FC<OcrResultModalProps> = ({
   const [attentionBlink, setAttentionBlink] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const blinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevLoadingRef = useRef(loading);
 
   useEffect(() => {
     return () => {
       if (blinkTimerRef.current) clearTimeout(blinkTimerRef.current);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
     };
   }, []);
 
@@ -52,17 +56,35 @@ export const OcrResultModal: React.FC<OcrResultModalProps> = ({
   };
 
   useEffect(() => {
-    window.electronAPI?.getOcrConfig().then((c) => {
-      if (c) setConfig(c);
-    });
+    let active = true;
+    window.electronAPI
+      ?.getOcrConfig()
+      .then((c) => {
+        if (active && c) setConfig(c);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
+
+  const scheduleCopiedReset = () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
+  };
 
   useEffect(() => {
     setEditedText(text);
     const finishedLoading = prevLoadingRef.current && !loading;
     prevLoadingRef.current = loading;
     if (finishedLoading && text && !error) {
-      navigator.clipboard.writeText(text).then(() => setCopied(true)).catch(() => {});
+      navigator.clipboard
+        .writeText(text)
+        .then(() => {
+          setCopied(true);
+          scheduleCopiedReset();
+        })
+        .catch(() => {});
     }
   }, [text, loading, error]);
 
@@ -78,7 +100,7 @@ export const OcrResultModal: React.FC<OcrResultModalProps> = ({
     try {
       await navigator.clipboard.writeText(editedText);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      scheduleCopiedReset();
     } catch {
       setCopied(false);
     }
@@ -88,7 +110,8 @@ export const OcrResultModal: React.FC<OcrResultModalProps> = ({
     const saved = await window.electronAPI?.saveOcrConfig(next);
     if (saved) setConfig(saved);
     setSavedNotice(true);
-    setTimeout(() => setSavedNotice(false), 1500);
+    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    savedTimerRef.current = setTimeout(() => setSavedNotice(false), 1500);
   };
 
   return (

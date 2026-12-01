@@ -187,36 +187,48 @@ async function readPdfFromDisk(filePath) {
 }
 
 function listWorkspacePdfs() {
-  const candidates = [
-    path.resolve(__dirname, '..', '..'),
-    app.getPath('documents'),
-  ];
+  const candidates = [];
+  if (!app.isPackaged) {
+    candidates.push(path.resolve(__dirname, '..'));
+  }
+  candidates.push(app.getPath('downloads'), app.getPath('documents'));
+
   const seen = new Set();
   const results = [];
 
   for (const dir of candidates) {
     try {
-      if (!fs.existsSync(dir)) continue;
+      if (!dir || !fs.existsSync(dir)) continue;
       const entries = fs.readdirSync(dir, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.pdf')) continue;
         const fullPath = path.join(dir, entry.name);
-        if (seen.has(fullPath)) continue;
-        seen.add(fullPath);
-        const stat = fs.statSync(fullPath);
-        results.push({
-          name: entry.name,
-          path: fullPath,
-          size: stat.size,
-        });
+        const key = process.platform === 'win32' ? fullPath.toLowerCase() : fullPath;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        try {
+          const stat = fs.statSync(fullPath);
+          results.push({
+            name: entry.name,
+            path: fullPath,
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+          });
+        } catch {
+          // Ignore individual unreadable or locked files
+        }
       }
     } catch {
       // Ignore inaccessible directories
     }
-    if (results.length >= 12) break;
   }
 
-  return results.slice(0, 12);
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results.slice(0, 12).map(({ name, path: filePath, size }) => ({
+    name,
+    path: filePath,
+    size,
+  }));
 }
 
 const MIN_WINDOW_WORKAREA_RATIO = 0.5;
