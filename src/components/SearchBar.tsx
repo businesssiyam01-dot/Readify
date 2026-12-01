@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Search, ChevronUp, ChevronDown, X } from 'lucide-react';
+import { Search, ChevronUp, ChevronDown, Loader2, ScanText, X } from 'lucide-react';
 
 interface SearchBarProps {
   query: string;
@@ -7,9 +7,14 @@ interface SearchBarProps {
   matchCount: number;
   activeIndex: number;
   isSearching?: boolean;
+  ocrProgress?: { scanned: number; total: number } | null;
+  usedOcrSearch?: boolean;
+  canRunOcrSearch?: boolean;
+  ocrError?: string | null;
   focusTrigger?: number;
   onPrev: () => void;
   onNext: () => void;
+  onRunOcrSearch?: () => void;
   onClose: () => void;
 }
 
@@ -19,9 +24,14 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   matchCount,
   activeIndex,
   isSearching = false,
+  ocrProgress = null,
+  usedOcrSearch = false,
+  canRunOcrSearch = false,
+  ocrError = null,
   focusTrigger = 0,
   onPrev,
   onNext,
+  onRunOcrSearch,
   onClose,
 }) => {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -33,7 +43,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
 
   return (
     <div className="search-hud">
-      <Search size={15} className="search-hud-icon" />
+      <Search size={13} className="search-hud-icon" />
       <input
         ref={inputRef}
         className="search-input"
@@ -48,22 +58,58 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           }
         }}
       />
-      <span className="search-count">
-        {query.trim()
-          ? isSearching
-            ? 'Searching...'
-            : matchCount > 0
-              ? `${activeIndex + 1} / ${matchCount}`
-              : '0 matches'
-          : ''}
-      </span>
+      {query.trim() && (
+        <div className="search-status-wrap">
+          {ocrProgress ? (
+            <span className="search-ocr-status" title="Searching scanned pages with OCR">
+              <Loader2 size={11} className="ocr-toast-spin" />
+              <span>
+                {matchCount > 0
+                  ? `${activeIndex + 1} / ${matchCount} · OCR ${ocrProgress.scanned}/${ocrProgress.total}`
+                  : `OCR ${ocrProgress.scanned}/${ocrProgress.total}…`}
+              </span>
+            </span>
+          ) : isSearching ? (
+            <span className="search-count">
+              {matchCount > 0 ? `${activeIndex + 1} / ${matchCount}…` : 'Searching...'}
+            </span>
+          ) : (
+            <>
+              {usedOcrSearch && !ocrError && (
+                <span className="search-ocr-tag" title="Matched via OCR">
+                  OCR
+                </span>
+              )}
+              <span className="search-count">
+                {matchCount > 0 ? `${activeIndex + 1} / ${matchCount}` : '0 matches'}
+              </span>
+              {ocrError && (
+                <span className="search-scanned-badge" title={ocrError}>
+                  {ocrError}
+                </span>
+              )}
+              {canRunOcrSearch && onRunOcrSearch && (
+                <button
+                  type="button"
+                  className="search-ocr-btn"
+                  onClick={onRunOcrSearch}
+                  title="Also search inside page images using OCR"
+                >
+                  <ScanText size={12} />
+                  <span>+OCR</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
       <button
         className="glass-btn icon-only"
         disabled={matchCount === 0}
         onClick={onPrev}
         title="Previous Match"
       >
-        <ChevronUp size={15} />
+        <ChevronUp size={14} />
       </button>
       <button
         className="glass-btn icon-only"
@@ -71,10 +117,10 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         onClick={onNext}
         title="Next Match"
       >
-        <ChevronDown size={15} />
+        <ChevronDown size={14} />
       </button>
       <button className="glass-btn icon-only" onClick={onClose} title="Close Search">
-        <X size={15} />
+        <X size={14} />
       </button>
     </div>
   );

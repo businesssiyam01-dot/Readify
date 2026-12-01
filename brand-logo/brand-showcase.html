@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Readify — Main Brand Logo · Sheikh Siyam</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <style>
+    :root {
+      --jet-black: #0D0D0D;
+      --crimson-red: #D90429;
+      --white: #FFFFFF;
+      --ink: #1A1A1A;
+      --ash: #6B6B72;
+      --line: #E3E3E8;
+      --mist: #F4F4F5;
+      --blush: #FDECEF;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: 'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--white);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+
+    .cover {
+      background: var(--jet-black);
+      color: var(--white);
+      padding: 64px 72px 56px;
+      border-left: 12px solid var(--crimson-red);
+    }
+
+    .cover-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 44px;
+    }
+
+    .brand-owner {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.2em;
+      text-transform: uppercase;
+      color: #F5F5F5;
+    }
+
+    .cover-tag {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      padding: 5px 12px;
+      background: var(--crimson-red);
+      color: var(--white);
+      border-radius: 3px;
+    }
+
+    .cover-grid {
+      display: grid;
+      grid-template-columns: 1.3fr 0.7fr;
+      gap: 48px;
+      align-items: center;
+    }
+
+    .cover h1 {
+      margin: 0 0 16px;
+      font-size: clamp(36px, 5vw, 56px);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.05;
+    }
+
+    .cover h1 .dot { color: var(--crimson-red); }
+
+    .short-rule {
+      width: 56px;
+      height: 5px;
+      background: var(--crimson-red);
+      margin-bottom: 18px;
+    }
+
+    .cover p {
+      margin: 0;
+      color: #D4D4D8;
+      max-width: 560px;
+      font-size: 15px;
+    }
+
+    .cover-hero-icon {
+      display: flex;
+      justify-content: flex-end;
+    }
+
+    .cover-hero-icon img {
+      width: 196px;
+      height: 196px;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 56px 40px 80px;
+    }
+
+    .section { margin-bottom: 64px; }
+
+    .section-num {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--crimson-red);
+      margin-bottom: 6px;
+    }
+
+    .section h2 {
+      margin: 0 0 10px;
+      font-size: 28px;
+      font-weight: 700;
+      color: var(--jet-black);
+    }
+
+    .section-desc {
+      margin: 0 0 28px;
+      color: var(--ash);
+      max-width: 68ch;
+      font-size: 15px;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 24px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 20px;
+    }
+
+    .card {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      overflow: hidden;
+      background: var(--white);
+    }
+
+    .preview-box {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 36px;
+      min-height: 220px;
+    }
+
+    .bg-black { background: var(--jet-black); }
+    .bg-white { background: var(--white); }
+    .bg-mist { background: var(--mist); }
+    .bg-crimson { background: var(--crimson-red); }
+
+    .card-meta {
+      padding: 16px 20px;
+      border-top: 1px solid var(--line);
+      background: var(--white);
+    }
+
+    .card-meta h3 {
+      margin: 0 0 4px;
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--jet-black);
+    }
+
+    .card-meta p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--ash);
+    }
+
+    /* Windows 11 Taskbar Simulation */
+    .taskbar-sim {
+      background: rgba(24, 24, 27, 0.94);
+      border-radius: 12px;
+      padding: 10px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+    }
+
+    .tb-slot {
+      width: 42px;
+      height: 42px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+
+    .tb-slot.active {
+      background: rgba(255, 255, 255, 0.1);
+    }
+
+    .tb-slot.active::after {
+      content: '';
+      position: absolute;
+      bottom: 2px;
+      width: 14px;
+      height: 3px;
+      border-radius: 2px;
+      background: var(--crimson-red);
+    }
+
+    .tb-placeholder {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.14);
+    }
+
+    .scale-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      gap: 28px;
+      padding: 28px 32px;
+      background: var(--jet-black);
+      border-radius: 12px;
+      color: #9A9A9F;
+    }
+
+    .scale-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .scale-item span {
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+
+    .footer {
+      border-top: 1px solid var(--line);
+      padding-top: 20px;
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--ash);
+    }
+  </style>
+</head>
+<body>
+  <header class="cover">
+    <div class="cover-top">
+      <div class="brand-owner">SHEIKH SIYAM · READIFY</div>
+      <div class="cover-tag">TRANSPARENT MAIN ICON</div>
+    </div>
+    <div class="cover-grid">
+      <div>
+        <h1>READIFY<br />BRAND LOGO<span class="dot">.</span></h1>
+        <div class="short-rule"></div>
+        <p>
+          Boxless, transparent-background <strong>Folded Page</strong> icon designed for Windows 11 taskbar, File Explorer PDFs, and desktop shortcuts — zero black outer frame.
+        </p>
+      </div>
+      <div class="cover-hero-icon">
+        <img src="./readify-icon.svg" alt="Readify Transparent App Icon" />
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="section">
+      <div class="section-num">01 — WINDOWS 11 TASKBAR &amp; APP ICON</div>
+      <h2>Boxless Transparent App Icon</h2>
+      <div class="short-rule"></div>
+      <p class="section-desc">
+        Sits directly on the taskbar or desktop with no black box around it, matching native Windows 11 apps.
+      </p>
+
+      <div class="taskbar-sim" style="margin-bottom: 24px;">
+        <div class="tb-slot"><div class="tb-placeholder"></div></div>
+        <div class="tb-slot"><div class="tb-placeholder"></div></div>
+        <div class="tb-slot active">
+          <img src="./exports/readify-icon-32.png" width="26" height="26" alt="Taskbar Icon" />
+        </div>
+        <div class="tb-slot"><div class="tb-placeholder"></div></div>
+        <div class="tb-slot"><div class="tb-placeholder"></div></div>
+      </div>
+
+      <div class="scale-strip">
+        <div class="scale-item">
+          <img src="./exports/readify-icon-16.png" width="16" height="16" alt="16px" />
+          <span>16px</span>
+        </div>
+        <div class="scale-item">
+          <img src="./exports/readify-icon-24.png" width="24" height="24" alt="24px" />
+          <span>24px</span>
+        </div>
+        <div class="scale-item">
+          <img src="./exports/readify-icon-32.png" width="32" height="32" alt="32px" />
+          <span>32px</span>
+        </div>
+        <div class="scale-item">
+          <img src="./exports/readify-icon-48.png" width="48" height="48" alt="48px" />
+          <span>48px</span>
+        </div>
+        <div class="scale-item">
+          <img src="./exports/readify-icon-64.png" width="64" height="64" alt="64px" />
+          <span>64px</span>
+        </div>
+        <div class="scale-item">
+          <img src="./exports/readify-icon-128.png" width="128" height="128" alt="128px" />
+          <span>128px</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-num">02 — STANDALONE &amp; MONOCHROME MARKS</div>
+      <h2>Surface Variants</h2>
+      <div class="short-rule"></div>
+      <div class="grid-3">
+        <div class="card">
+          <div class="preview-box bg-black">
+            <img src="./readify-icon.svg" width="144" height="144" alt="Primary Transparent Icon" />
+          </div>
+          <div class="card-meta">
+            <h3>Primary Transparent Icon</h3>
+            <p><code>readify-icon.svg</code> · Used for <code>icon.ico</code> &amp; all PNGs</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="preview-box bg-white">
+            <img src="./readify-mark-light.svg" width="144" height="144" alt="Light Surface Mark" />
+          </div>
+          <div class="card-meta">
+            <h3>Light Surface Mark</h3>
+            <p><code>readify-mark-light.svg</code> · Inner pages &amp; print</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="preview-box bg-crimson">
+            <img src="./readify-mark-mono-white.svg" width="144" height="144" alt="Mono White Mark" />
+          </div>
+          <div class="card-meta">
+            <h3>Monochrome White</h3>
+            <p><code>readify-mark-mono-white.svg</code> · Crimson blocks &amp; badges</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-num">03 — WORDMARKS &amp; LOCKUPS</div>
+      <h2>Horizontal &amp; Stacked Lockups</h2>
+      <div class="short-rule"></div>
+      <div class="grid-2" style="margin-bottom: 24px;">
+        <div class="card">
+          <div class="preview-box bg-black" style="padding: 28px;">
+            <img src="./readify-wordmark-dark.svg" style="width: 100%; max-width: 440px; height: auto;" alt="Wordmark Dark" />
+          </div>
+          <div class="card-meta">
+            <h3>Horizontal Lockup — Dark</h3>
+            <p><code>readify-wordmark-dark.svg</code></p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="preview-box bg-mist" style="padding: 28px;">
+            <img src="./readify-wordmark-light.svg" style="width: 100%; max-width: 440px; height: auto;" alt="Wordmark Light" />
+          </div>
+          <div class="card-meta">
+            <h3>Horizontal Lockup — Light</h3>
+            <p><code>readify-wordmark-light.svg</code></p>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="preview-box bg-mist" style="padding: 28px;">
+            <img src="./readify-stacked-dark.svg" style="width: 100%; max-width: 300px; height: auto;" alt="Stacked Dark" />
+          </div>
+          <div class="card-meta">
+            <h3>Stacked Lockup — Dark</h3>
+            <p><code>readify-stacked-dark.svg</code></p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="preview-box bg-mist" style="padding: 28px;">
+            <img src="./readify-stacked-light.svg" style="width: 100%; max-width: 300px; height: auto;" alt="Stacked Light" />
+          </div>
+          <div class="card-meta">
+            <h3>Stacked Lockup — Light</h3>
+            <p><code>readify-stacked-light.svg</code></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>SHEIKH SIYAM · READIFY LOGO SYSTEM</span>
+      <span>BLACK · RED · WHITE</span>
+    </footer>
+  </main>
+</body>
+</html>

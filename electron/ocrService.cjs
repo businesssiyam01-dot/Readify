@@ -4,7 +4,14 @@ const { app } = require('electron');
 const { createWorker } = require('tesseract.js');
 
 let workerPromise = null;
+let tesseractQueue = Promise.resolve();
 const activeOcrControllers = new Map();
+
+function enqueueTesseractTask(fn) {
+  const run = tesseractQueue.then(fn, fn);
+  tesseractQueue = run.catch(() => {});
+  return run;
+}
 
 function createTimedAbortSignal(timeoutMs, externalSignal) {
   const controller = new AbortController();
@@ -92,59 +99,149 @@ function ensureTessdataDir() {
   return tessDir;
 }
 
+function resetBrokenOcrWorker(expectedPromise, brokenWorker) {
+  if (expectedPromise && workerPromise === expectedPromise) {
+    workerPromise = null;
+  }
+  if (brokenWorker && typeof brokenWorker.terminate === 'function') {
+    brokenWorker.terminate().catch(() => {});
+  }
+}
+
 async function getOcrWorker() {
   if (!workerPromise) {
-    workerPromise = (async () => {
+    let createdWorker = null;
+    const currentPromise = (async () => {
       const langPath = ensureTessdataDir();
       const worker = await createWorker('ben+eng', 1, {
         langPath,
         cacheMethod: 'none',
+        errorHandler: (err) => {
+          console.error('[Readify OCR] Tesseract worker error:', err);
+          resetBrokenOcrWorker(currentPromise, worker);
+        },
       });
+      createdWorker = worker;
+      if (worker?.worker && typeof worker.worker.on === 'function') {
+        worker.worker.on('error', (err) => {
+          console.error('[Readify OCR] Worker thread error:', err);
+          resetBrokenOcrWorker(currentPromise, worker);
+        });
+        worker.worker.on('exit', (code) => {
+          if (code !== 0) {
+            console.warn(`[Readify OCR] Worker thread exited unexpectedly (code ${code})`);
+          }
+          if (workerPromise === currentPromise) {
+            workerPromise = null;
+          }
+        });
+      }
       await worker.setParameters({
         user_defined_dpi: '300',
         preserve_interword_spaces: '1',
       });
       return worker;
     })().catch((err) => {
-      workerPromise = null;
+      resetBrokenOcrWorker(currentPromise, createdWorker);
       throw err;
     });
+    workerPromise = currentPromise;
   }
   return workerPromise;
 }
 
 async function recognizeWithTesseract(imageBytes, externalSignal) {
-  if (externalSignal?.aborted) {
-    const abortErr = new Error('OCR cancelled');
-    abortErr.name = 'AbortError';
-    throw abortErr;
-  }
-  const worker = await getOcrWorker();
-  if (externalSignal?.aborted) {
-    const abortErr = new Error('OCR cancelled');
-    abortErr.name = 'AbortError';
-    throw abortErr;
-  }
-  const buffer = Buffer.from(imageBytes);
-  const {
-    data: { text, confidence },
-  } = await worker.recognize(buffer);
+  return enqueueTesseractTask(async () => {
+    if (externalSignal?.aborted) {
+      const abortErr = new Error('OCR cancelled');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    const currentPromise = getOcrWorker();
+    const worker = await currentPromise;
+    if (externalSignal?.aborted) {
+      const abortErr = new Error('OCR cancelled');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    try {
+      const buffer = Buffer.from(imageBytes);
+      const {
+        data: { text, confidence },
+      } = await worker.recognize(buffer);
 
-  return {
-    text: (text || '').trim(),
-    confidence: Math.round(confidence || 0),
-    engine: 'offline',
-  };
+      return {
+        text: (text || '').trim(),
+        confidence: Math.round(confidence || 0),
+        engine: 'offline',
+      };
+    } catch (err) {
+      resetBrokenOcrWorker(currentPromise, worker);
+      throw err;
+    }
+  });
 }
 
-async function callGeminiModel(model, base64Png, apiKey, externalSignal) {
+async function recognizePageForSearch(payload) {
+  const pngBytes = payload?.pngBytes;
+  const width = Number(payload?.width) || 0;
+  const height = Number(payload?.height) || 0;
+  if (!pngBytes || width <= 0 || height <= 0) {
+    return { words: [] };
+  }
+
+  return enqueueTesseractTask(async () => {
+    const currentPromise = getOcrWorker();
+    const worker = await currentPromise;
+    try {
+      const buffer = Buffer.from(pngBytes);
+      const { data } = await worker.recognize(buffer, undefined, { blocks: true });
+      const words = [];
+
+      for (const block of data?.blocks || []) {
+        for (const para of block.paragraphs || []) {
+          for (const line of para.lines || []) {
+            for (const word of line.words || []) {
+              const text = (word.text || '').trim();
+              const b = word.bbox;
+              if (!text || !b) continue;
+              const w = (b.x1 - b.x0) / width;
+              const h = (b.y1 - b.y0) / height;
+              if (w <= 0 || h <= 0) continue;
+              words.push({
+                text,
+                x: Math.max(0, Math.min(1, b.x0 / width)),
+                y: Math.max(0, Math.min(1, b.y0 / height)),
+                width: Math.max(0, Math.min(1, w)),
+                height: Math.max(0, Math.min(1, h)),
+              });
+            }
+          }
+        }
+      }
+
+      return { words };
+    } catch (err) {
+      resetBrokenOcrWorker(currentPromise, worker);
+      throw err;
+    }
+  }).catch((err) => {
+    console.error('[Readify OCR Search] failed:', err);
+    return {
+      words: [],
+      error: err instanceof Error ? err.message : 'OCR search failed',
+    };
+  });
+}
+
+async function callGeminiModel(model, base64Png, apiKey, externalSignal, timeoutMs = 8000) {
   if (externalSignal?.aborted) {
     const abortErr = new Error('OCR cancelled');
     abortErr.name = 'AbortError';
     throw abortErr;
   }
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const { signal, cleanup } = createTimedAbortSignal(15000, externalSignal);
+  const { signal, cleanup } = createTimedAbortSignal(timeoutMs, externalSignal);
   try {
     const res = await fetch(url, {
       method: 'POST',
@@ -178,7 +275,9 @@ async function callGeminiModel(model, base64Png, apiKey, externalSignal) {
 
     const json = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(json?.error?.message || `Gemini HTTP ${res.status}`);
+      const err = new Error(json?.error?.message || `Gemini HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
     const text = json?.candidates?.[0]?.content?.parts?.[0]?.text;
     if (typeof text !== 'string') {
@@ -190,6 +289,20 @@ async function callGeminiModel(model, base64Png, apiKey, externalSignal) {
   }
 }
 
+function isNonRetryableGeminiError(err) {
+  const status = err?.status;
+  if (status === 400 || status === 401 || status === 403) {
+    return true;
+  }
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    msg.includes('api key not valid') ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('permission denied') ||
+    msg.includes('billing')
+  );
+}
+
 async function recognizeWithGemini(rawPngBytes, apiKey, externalSignal) {
   const base64Png = Buffer.from(rawPngBytes).toString('base64');
   const models = [
@@ -198,6 +311,7 @@ async function recognizeWithGemini(rawPngBytes, apiKey, externalSignal) {
     'gemini-3.1-flash-lite',
     'gemini-3.8-flash',
   ];
+  const deadline = Date.now() + 18000;
   let lastError = null;
 
   for (const model of models) {
@@ -206,8 +320,17 @@ async function recognizeWithGemini(rawPngBytes, apiKey, externalSignal) {
       abortErr.name = 'AbortError';
       throw abortErr;
     }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 500) break;
+
     try {
-      const text = await callGeminiModel(model, base64Png, apiKey, externalSignal);
+      const text = await callGeminiModel(
+        model,
+        base64Png,
+        apiKey,
+        externalSignal,
+        Math.min(8000, remainingMs)
+      );
       return {
         text,
         confidence: 99,
@@ -218,6 +341,9 @@ async function recognizeWithGemini(rawPngBytes, apiKey, externalSignal) {
         throw err;
       }
       lastError = err;
+      if (isNonRetryableGeminiError(err)) {
+        break;
+      }
     }
   }
 
@@ -308,6 +434,7 @@ module.exports = {
   getOcrConfig,
   saveOcrConfig,
   recognizePngPayload,
+  recognizePageForSearch,
   cancelOcrRequest,
   terminateOcrWorker,
 };

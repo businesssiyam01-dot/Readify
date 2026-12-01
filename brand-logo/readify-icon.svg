@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Transparent App Icon (No black box/border) — Full-scale for Windows 11 Taskbar & Desktop -->
+  <path fill="#FFFFFF" stroke="#E3E3E8" stroke-width="4" d="
+    M 98 36
+    L 324 36
+    L 436 148
+    L 436 454
+    C 436 466.15 426.15 476 414 476
+    L 98 476
+    C 85.85 476 76 466.15 76 454
+    L 76 58
+    C 76 45.85 85.85 36 98 36
+    Z
+  "/>
+
+  <!-- Crimson Red Folded Corner (#D90429) -->
+  <path fill="#D90429" d="
+    M 324 36
+    L 324 134
+    C 324 141.73 330.27 148 338 148
+    L 436 148
+    Z
+  "/>
+
+  <!-- Crisp Editorial Reading Bars (#0D0D0D & #6B6B72) -->
+  <rect x="132" y="204" width="186" height="40" rx="7" fill="#0D0D0D"/>
+  <rect x="132" y="280" width="248" height="26" rx="5" fill="#0D0D0D"/>
+  <rect x="132" y="336" width="210" height="26" rx="5" fill="#6B6B72"/>
+  <rect x="132" y="392" width="144" height="26" rx="5" fill="#6B6B72"/>
+</svg>

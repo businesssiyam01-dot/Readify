@@ -1,14 +1,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type * as pdfjsLib from 'pdfjs-dist';
-import { BookOpen, Layers, ChevronRight } from 'lucide-react';
-import type { OutlineNode } from '../types/pdf';
 import { schedulePdfRender } from '../utils/renderQueue';
 
 interface SidebarProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
   numPages: number;
   currentPage: number;
-  outline: OutlineNode[];
   isOpen: boolean;
   onSelectPage: (pageNumber: number) => void;
 }
@@ -143,46 +140,13 @@ const ThumbnailItem: React.FC<ThumbnailItemProps> = React.memo(({
   );
 });
 
-const OutlineBranch: React.FC<{
-  nodes: OutlineNode[];
-  depth?: number;
-  onSelectPage: (pageNumber: number) => void;
-}> = ({ nodes, depth = 0, onSelectPage }) => (
-  <>
-    {nodes.map((node, i) => (
-      <div key={`${node.title}-${i}`}>
-        <button
-          className="outline-item"
-          style={{ paddingLeft: 10 + depth * 14 }}
-          onClick={() => node.pageNumber && onSelectPage(node.pageNumber)}
-          disabled={!node.pageNumber}
-        >
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {node.title}
-          </span>
-          {node.pageNumber ? (
-            <span style={{ fontSize: 11, opacity: 0.6 }}>{node.pageNumber}</span>
-          ) : (
-            <ChevronRight size={13} style={{ opacity: 0.4 }} />
-          )}
-        </button>
-        {node.items.length > 0 && (
-          <OutlineBranch nodes={node.items} depth={depth + 1} onSelectPage={onSelectPage} />
-        )}
-      </div>
-    ))}
-  </>
-);
-
 export const Sidebar: React.FC<SidebarProps> = ({
   pdfDoc,
   numPages,
   currentPage,
-  outline,
   isOpen,
   onSelectPage,
 }) => {
-  const [tab, setTab] = useState<'pages' | 'outline'>('pages');
   const [estimatedThumbHeight, setEstimatedThumbHeight] = useState(DEFAULT_THUMB_HEIGHT);
   const sidebarBodyRef = useRef<HTMLDivElement>(null);
   const thumbRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
@@ -190,23 +154,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const prevSyncRef = useRef<{
     pdfDoc: pdfjsLib.PDFDocumentProxy | null;
     isOpen: boolean;
-    tab: 'pages' | 'outline';
     currentPage: number;
   }>({
     pdfDoc: null,
     isOpen: false,
-    tab: 'pages',
     currentPage: 1,
   });
-
-  const hasOutline = outline.length > 0;
-  const activeTab: 'pages' | 'outline' = hasOutline ? tab : 'pages';
-
-  useEffect(() => {
-    if (!hasOutline && tab !== 'pages') {
-      setTab('pages');
-    }
-  }, [hasOutline, tab]);
 
   useEffect(() => {
     let cancelled = false;
@@ -235,7 +188,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const scrollActiveThumbIntoView = useCallback(
     (behavior: ScrollBehavior) => {
-      if (!isOpen || activeTab !== 'pages') return;
+      if (!isOpen) return;
       const container = sidebarBodyRef.current;
       const activeEl = thumbRefs.current.get(currentPage);
       if (!container || !activeEl) return;
@@ -256,7 +209,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       );
       container.scrollTo({ top: targetTop, behavior });
     },
-    [currentPage, isOpen, activeTab]
+    [currentPage, isOpen]
   );
 
   useEffect(() => {
@@ -279,20 +232,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   useLayoutEffect(() => {
     const prev = prevSyncRef.current;
-    prevSyncRef.current = { pdfDoc, isOpen, tab: activeTab, currentPage };
+    prevSyncRef.current = { pdfDoc, isOpen, currentPage };
 
-    if (!isOpen || activeTab !== 'pages') return;
+    if (!isOpen) return;
 
     const isNewDoc = prev.pdfDoc !== pdfDoc;
     const justOpened = !prev.isOpen && isOpen;
-    const justSwitchedToPages = prev.tab !== 'pages' && activeTab === 'pages';
     const isFarJump = Math.abs(currentPage - prev.currentPage) > 5;
     const behavior: ScrollBehavior =
-      isNewDoc || justOpened || justSwitchedToPages || isFarJump ? 'auto' : 'smooth';
+      isNewDoc || justOpened || isFarJump ? 'auto' : 'smooth';
 
     keepActiveCenteredUntilRef.current = performance.now() + 600;
     scrollActiveThumbIntoView(behavior);
-  }, [pdfDoc, currentPage, isOpen, activeTab, scrollActiveThumbIntoView]);
+  }, [pdfDoc, currentPage, isOpen, scrollActiveThumbIntoView]);
 
   useLayoutEffect(() => {
     if (performance.now() < keepActiveCenteredUntilRef.current) {
@@ -312,30 +264,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside className={`sidebar ${isOpen ? 'open' : 'collapsed'}`} aria-hidden={!isOpen}>
       <div className="sidebar-inner">
-        {hasOutline && (
-          <div className="sidebar-tabs">
-            <button
-              className={`sidebar-tab ${activeTab === 'pages' ? 'active' : ''}`}
-              onClick={() => setTab('pages')}
-            >
-              <Layers size={13} />
-              <span>Pages</span>
-            </button>
-            <button
-              className={`sidebar-tab ${activeTab === 'outline' ? 'active' : ''}`}
-              onClick={() => setTab('outline')}
-            >
-              <BookOpen size={13} />
-              <span>Outline</span>
-            </button>
-          </div>
-        )}
-
-        <div
-          className={`sidebar-body ${activeTab !== 'pages' ? 'is-hidden' : ''}`}
-          ref={sidebarBodyRef}
-          aria-hidden={activeTab !== 'pages'}
-        >
+        <div className="sidebar-body" ref={sidebarBodyRef}>
           {Array.from({ length: numPages }, (_, idx) => idx + 1).map((pageNum) => (
             <ThumbnailItem
               key={pageNum}
@@ -349,15 +278,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             />
           ))}
         </div>
-
-        {hasOutline && (
-          <div
-            className={`sidebar-body ${activeTab !== 'outline' ? 'is-hidden' : ''}`}
-            aria-hidden={activeTab !== 'outline'}
-          >
-            <OutlineBranch nodes={outline} onSelectPage={onSelectPage} />
-          </div>
-        )}
       </div>
     </aside>
   );

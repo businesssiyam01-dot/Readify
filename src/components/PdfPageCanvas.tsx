@@ -72,14 +72,25 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     scale: number;
     rotation: number;
   } | null>(null);
+  const origSpanTextRef = useRef(new WeakMap<HTMLElement, string>());
+  const highlightedSpansRef = useRef<Set<HTMLElement>>(new Set());
+  const lastScrolledMatchRef = useRef<{
+    match: SearchMatch | null;
+    textVersion: number;
+  }>({ match: null, textVersion: 0 });
+  const activeOcrBoxRef = useRef<HTMLDivElement | null>(null);
+  const lastScrolledOcrMatchRef = useRef<SearchMatch | null>(null);
   const isInViewportRef = useRef(isPriorityPage);
   const isNearBufferRef = useRef(isPriorityPage);
-  const leftPressRef = useRef<{
+  const dragSessionRef = useRef<{
     startX: number;
     startY: number;
+    currentX: number;
+    currentY: number;
     activeDrag: boolean;
     startedInOcrMode: boolean;
   } | null>(null);
+  const cleanupDragListenersRef = useRef<(() => void) | null>(null);
 
   const activeSize = baseSize ?? defaultPageSize;
   const activeSizeRef = useRef(activeSize);
@@ -462,6 +473,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       textLayerDiv.appendChild(endOfContent);
 
       textDivsRef.current = textLayerInstance.textDivs;
+      highlightedSpansRef.current.clear();
       textBuiltForRef.current = { pdfDoc, scale: renderScale, rotation };
       setTextVersion((v) => v + 1);
     };
@@ -496,33 +508,117 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     };
   }, [pdfDoc, pageNumber, renderScale, rotation, isNearViewport, renderVersion, altHeld, pageMatches.length]);
 
-  // Apply normalized search highlights across fragmented PDF.js TextLayer spans
+  // Apply exact character-range search highlights inside PDF.js TextLayer spans
   useEffect(() => {
+    for (const prevSpan of highlightedSpansRef.current) {
+      const orig = origSpanTextRef.current.get(prevSpan);
+      if (orig !== undefined && prevSpan.childElementCount > 0) {
+        prevSpan.textContent = orig;
+      }
+    }
+    highlightedSpansRef.current.clear();
+
     const spans = textDivsRef.current;
     if (!spans.length) return;
 
-    for (const span of spans) {
-      span.classList.remove('search-hit', 'search-hit-active');
-    }
+    const intervalsBySpan = new Map<
+      number,
+      Array<{ start: number; end: number; active: boolean }>
+    >();
 
     for (const match of pageMatches) {
-      for (const idx of match.itemIndices) {
-        spans[idx]?.classList.add('search-hit');
+      const isActive = activeMatch === match;
+      for (const range of match.ranges) {
+        const list = intervalsBySpan.get(range.itemIndex);
+        const item = { start: range.start, end: range.end, active: isActive };
+        if (list) list.push(item);
+        else intervalsBySpan.set(range.itemIndex, [item]);
       }
+    }
+
+    let firstActiveMark: HTMLElement | null = null;
+
+    for (const [itemIndex, intervals] of intervalsBySpan) {
+      const span = spans[itemIndex];
+      if (!span) continue;
+
+      let orig = origSpanTextRef.current.get(span);
+      if (orig === undefined) {
+        orig = span.textContent ?? '';
+        origSpanTextRef.current.set(span, orig);
+      }
+      if (!orig) continue;
+
+      const points = new Set<number>([0, orig.length]);
+      const clamped: Array<{ start: number; end: number; active: boolean }> = [];
+      for (const iv of intervals) {
+        const s = Math.max(0, Math.min(orig.length, iv.start));
+        const e = Math.max(0, Math.min(orig.length, iv.end));
+        if (e > s) {
+          clamped.push({ start: s, end: e, active: iv.active });
+          points.add(s);
+          points.add(e);
+        }
+      }
+      if (clamped.length === 0) continue;
+
+      const sortedPts = Array.from(points).sort((a, b) => a - b);
+      const frag = document.createDocumentFragment();
+
+      for (let i = 0; i < sortedPts.length - 1; i++) {
+        const a = sortedPts[i];
+        const b = sortedPts[i + 1];
+        if (b <= a) continue;
+
+        let hit = false;
+        let activeHit = false;
+        for (const iv of clamped) {
+          if (iv.start <= a && b <= iv.end) {
+            hit = true;
+            if (iv.active) activeHit = true;
+          }
+        }
+
+        const slice = orig.slice(a, b);
+        if (!hit) {
+          frag.appendChild(document.createTextNode(slice));
+        } else {
+          const mark = document.createElement('mark');
+          mark.className = activeHit ? 'search-hit search-hit-active' : 'search-hit';
+          mark.textContent = slice;
+          if (activeHit && !firstActiveMark) firstActiveMark = mark;
+          frag.appendChild(mark);
+        }
+      }
+
+      span.replaceChildren(frag);
+      highlightedSpansRef.current.add(span);
     }
 
     if (activeMatch?.pageNumber === pageNumber) {
-      let firstActive: HTMLElement | null = null;
-      for (const idx of activeMatch.itemIndices) {
-        const span = spans[idx];
-        if (span) {
-          span.classList.add('search-hit-active');
-          if (!firstActive) firstActive = span;
-        }
+      if (
+        firstActiveMark &&
+        (lastScrolledMatchRef.current.match !== activeMatch ||
+          lastScrolledMatchRef.current.textVersion !== textVersion)
+      ) {
+        lastScrolledMatchRef.current = { match: activeMatch, textVersion };
+        firstActiveMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
-      firstActive?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else if (lastScrolledMatchRef.current.match !== null) {
+      lastScrolledMatchRef.current = { match: null, textVersion };
     }
   }, [pageMatches, activeMatch, pageNumber, textVersion]);
+
+  useEffect(() => {
+    if (activeMatch?.pageNumber === pageNumber && activeMatch.ocrBoxes?.length) {
+      if (lastScrolledOcrMatchRef.current !== activeMatch && activeOcrBoxRef.current) {
+        lastScrolledOcrMatchRef.current = activeMatch;
+        activeOcrBoxRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    } else if (lastScrolledOcrMatchRef.current !== null) {
+      lastScrolledOcrMatchRef.current = null;
+    }
+  }, [activeMatch, pageNumber, pageMatches]);
 
   // Preprocess crop into crisp high-contrast black-on-white for maximum Bengali+English OCR accuracy
   const preprocessForOcr = (ctx: CanvasRenderingContext2D, w: number, h: number) => {
@@ -558,7 +654,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     ctx.putImageData(img, 0, 0);
   };
 
-  // Crop selected box at ~300 DPI with background cleanup for crisp Bengali+English OCR
+  // Crop selected box at ~300 DPI directly (without allocating a full-page canvas)
   const captureOcrRegion = async (rect: SelectionRect): Promise<boolean> => {
     const left = Math.min(rect.startX, rect.endX);
     const top = Math.min(rect.startY, rect.endY);
@@ -566,38 +662,49 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     const height = Math.abs(rect.endY - rect.startY);
     if (width < 12 || height < 12) return false;
 
-    const page = await pdfDoc.getPage(pageNumber);
-    const ocrScale = Math.max(4.0, scale * 2.5);
-    const hiViewport = page.getViewport({ scale: ocrScale, rotation });
+    const MAX_OCR_CROP_DIM = 4096;
+    const MAX_OCR_CROP_PIXELS = 12_000_000;
 
-    const fullCanvas = document.createElement('canvas');
-    fullCanvas.width = Math.floor(hiViewport.width);
-    fullCanvas.height = Math.floor(hiViewport.height);
-    const fullCtx = fullCanvas.getContext('2d');
-    if (!fullCtx) return false;
+    const page = await pdfDoc.getPage(pageNumber);
+    const rawOcrScale = Math.max(4.0, scale * 2.5);
+    const rawRatio = rawOcrScale / Math.max(0.1, scale);
+    const rawCropW = Math.max(1, width * rawRatio);
+    const rawCropH = Math.max(1, height * rawRatio);
+    const dimCap = Math.min(1, MAX_OCR_CROP_DIM / rawCropW, MAX_OCR_CROP_DIM / rawCropH);
+    const areaCap = Math.min(1, Math.sqrt(MAX_OCR_CROP_PIXELS / (rawCropW * rawCropH)));
+    const ocrScale = Math.max(1, rawOcrScale * Math.min(dimCap, areaCap));
+
+    const hiViewport = page.getViewport({ scale: ocrScale, rotation });
+    const ratio = ocrScale / Math.max(0.1, scale);
+    const pad = 28;
+    const sx = Math.max(0, Math.floor(left * ratio));
+    const sy = Math.max(0, Math.floor(top * ratio));
+    const maxW = Math.max(0, Math.floor(hiViewport.width) - sx);
+    const maxH = Math.max(0, Math.floor(hiViewport.height) - sy);
+    const sw = Math.min(maxW, Math.ceil(width * ratio));
+    const sh = Math.min(maxH, Math.ceil(height * ratio));
+    if (sw <= 0 || sh <= 0) return false;
 
     const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = sw + pad * 2;
+    cropCanvas.height = sh + pad * 2;
+    const cropCtx = cropCanvas.getContext('2d');
+    if (!cropCtx) return false;
+
     try {
-      await page.render({ canvasContext: fullCtx, viewport: hiViewport }).promise;
+      await page.render({
+        canvasContext: cropCtx,
+        viewport: hiViewport,
+        transform: [1, 0, 0, 1, -sx + pad, -sy + pad],
+      }).promise;
 
-      const ratio = ocrScale / scale;
-      const pad = 28;
-      const sx = Math.max(0, Math.floor(left * ratio));
-      const sy = Math.max(0, Math.floor(top * ratio));
-      const sw = Math.min(fullCanvas.width - sx, Math.ceil(width * ratio));
-      const sh = Math.min(fullCanvas.height - sy, Math.ceil(height * ratio));
-      if (sw <= 0 || sh <= 0) return false;
-
-      cropCanvas.width = sw + pad * 2;
-      cropCanvas.height = sh + pad * 2;
-      const cropCtx = cropCanvas.getContext('2d');
-      if (!cropCtx) return false;
-
-      // Sample top-left pixel so padding matches before normalization
-      const corner = fullCtx.getImageData(sx, sy, 1, 1).data;
+      // Sample top-left pixel of the cropped area and overwrite outer padding strips cleanly
+      const corner = cropCtx.getImageData(pad, pad, 1, 1).data;
       cropCtx.fillStyle = `rgb(${corner[0]}, ${corner[1]}, ${corner[2]})`;
-      cropCtx.fillRect(0, 0, cropCanvas.width, cropCanvas.height);
-      cropCtx.drawImage(fullCanvas, sx, sy, sw, sh, pad, pad, sw, sh);
+      cropCtx.fillRect(0, 0, cropCanvas.width, pad);
+      cropCtx.fillRect(0, pad + sh, cropCanvas.width, pad);
+      cropCtx.fillRect(0, pad, pad, sh);
+      cropCtx.fillRect(pad + sw, pad, pad, sh);
 
       const canvasToPngBytes = async (c: HTMLCanvasElement) => {
         const blob = await new Promise<Blob | null>((resolve) =>
@@ -617,69 +724,124 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       onOcrCapture({ rawPng, cleanPng });
       return true;
     } finally {
-      fullCanvas.width = 0;
-      fullCanvas.height = 0;
       cropCanvas.width = 0;
       cropCanvas.height = 0;
     }
   };
 
-  const getRelativePoint = (e: React.MouseEvent<HTMLDivElement>) => {
-    const box = e.currentTarget.getBoundingClientRect();
+  useEffect(() => {
+    return () => {
+      cleanupDragListenersRef.current?.();
+      cleanupDragListenersRef.current = null;
+    };
+  }, []);
+
+  const getRelativeClientPoint = (clientX: number, clientY: number) => {
+    const box = containerRef.current?.getBoundingClientRect();
+    if (!box) return { x: 0, y: 0 };
     return {
-      x: Math.max(0, Math.min(box.width, e.clientX - box.left)),
-      y: Math.max(0, Math.min(box.height, e.clientY - box.top)),
+      x: Math.max(0, Math.min(box.width, clientX - box.left)),
+      y: Math.max(0, Math.min(box.height, clientY - box.top)),
+    };
+  };
+
+  const beginMarqueeDrag = (
+    clientX: number,
+    clientY: number,
+    startedInOcrMode: boolean
+  ) => {
+    cleanupDragListenersRef.current?.();
+
+    const pt = getRelativeClientPoint(clientX, clientY);
+    dragSessionRef.current = {
+      startX: pt.x,
+      startY: pt.y,
+      currentX: pt.x,
+      currentY: pt.y,
+      activeDrag: startedInOcrMode,
+      startedInOcrMode,
+    };
+
+    if (startedInOcrMode) {
+      window.getSelection()?.removeAllRanges();
+      setMarquee({ startX: pt.x, startY: pt.y, endX: pt.x, endY: pt.y });
+    }
+
+    const onWindowMouseMove = (ev: MouseEvent) => {
+      const session = dragSessionRef.current;
+      if (!session) return;
+      const nextPt = getRelativeClientPoint(ev.clientX, ev.clientY);
+      session.currentX = nextPt.x;
+      session.currentY = nextPt.y;
+
+      if (!session.activeDrag) {
+        const dist = Math.hypot(nextPt.x - session.startX, nextPt.y - session.startY);
+        if (dist < 6) return;
+        session.activeDrag = true;
+        window.getSelection()?.removeAllRanges();
+        onActivateOcrMode();
+      }
+
+      setMarquee({
+        startX: session.startX,
+        startY: session.startY,
+        endX: nextPt.x,
+        endY: nextPt.y,
+      });
+    };
+
+    const finishSession = (shouldCapture: boolean) => {
+      cleanupDragListenersRef.current?.();
+      cleanupDragListenersRef.current = null;
+      const session = dragSessionRef.current;
+      dragSessionRef.current = null;
+      if (!session || !session.activeDrag) return;
+
+      const finishedRect: SelectionRect = {
+        startX: session.startX,
+        startY: session.startY,
+        endX: session.currentX,
+        endY: session.currentY,
+      };
+      setMarquee(null);
+
+      if (!shouldCapture) {
+        if (!session.startedInOcrMode) onCancelOcrMode?.();
+        return;
+      }
+
+      captureOcrRegion(finishedRect)
+        .then((captured) => {
+          if (!captured && !session.startedInOcrMode) onCancelOcrMode?.();
+        })
+        .catch(() => {
+          if (!session.startedInOcrMode) onCancelOcrMode?.();
+        });
+    };
+
+    const onWindowMouseUp = (ev: MouseEvent) => {
+      if (ev.button !== 0) return;
+      finishSession(true);
+    };
+
+    const onWindowBlur = () => {
+      finishSession(false);
+    };
+
+    window.addEventListener('mousemove', onWindowMouseMove);
+    window.addEventListener('mouseup', onWindowMouseUp);
+    window.addEventListener('blur', onWindowBlur);
+
+    cleanupDragListenersRef.current = () => {
+      window.removeEventListener('mousemove', onWindowMouseMove);
+      window.removeEventListener('mouseup', onWindowMouseUp);
+      window.removeEventListener('blur', onWindowBlur);
     };
   };
 
   const handlePageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0 || e.altKey || ocrMode) return;
-    const pt = getRelativePoint(e);
-    leftPressRef.current = {
-      startX: pt.x,
-      startY: pt.y,
-      activeDrag: false,
-      startedInOcrMode: ocrMode,
-    };
-  };
-
-  const handlePageMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    const press = leftPressRef.current;
-    if (!press) return;
-    const pt = getRelativePoint(e);
-    const dist = Math.hypot(pt.x - press.startX, pt.y - press.startY);
-
-    if (!press.activeDrag && dist >= 6) {
-      press.activeDrag = true;
-      window.getSelection()?.removeAllRanges();
-      onActivateOcrMode();
-      setMarquee({ startX: press.startX, startY: press.startY, endX: pt.x, endY: pt.y });
-    } else if (press.activeDrag) {
-      setMarquee((prev) => (prev ? { ...prev, endX: pt.x, endY: pt.y } : null));
-    }
-  };
-
-  const finishLeftDrag = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.type === 'mouseup' && e.button !== 0) return;
-    if (!leftPressRef.current) return;
-    const { activeDrag: wasActive, startedInOcrMode } = leftPressRef.current;
-    leftPressRef.current = null;
-
-    if (wasActive) {
-      const finished = marquee;
-      setMarquee(null);
-      if (!finished) {
-        if (!startedInOcrMode) onCancelOcrMode?.();
-        return;
-      }
-      captureOcrRegion(finished)
-        .then((captured) => {
-          if (!captured && !startedInOcrMode) onCancelOcrMode?.();
-        })
-        .catch(() => {
-          if (!startedInOcrMode) onCancelOcrMode?.();
-        });
-    }
+    beginMarqueeDrag(e.clientX, e.clientY, false);
   };
 
   const normalizedMarquee = marquee
@@ -692,6 +854,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     : null;
 
   const allowNativeTextSelect = altHeld && !normalizedMarquee;
+  const ocrMatches = pageMatches.filter((m) => m.ocrBoxes && m.ocrBoxes.length > 0);
 
   return (
     <div
@@ -700,9 +863,6 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       style={{ width: dimensions.width, height: dimensions.height }}
       data-page-number={pageNumber}
       onMouseDown={handlePageMouseDown}
-      onMouseMove={handlePageMouseMove}
-      onMouseUp={finishLeftDrag}
-      onMouseLeave={finishLeftDrag}
     >
       <canvas
         ref={canvasRef}
@@ -718,31 +878,35 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
         className="textLayer"
         style={{ pointerEvents: allowNativeTextSelect ? 'auto' : 'none' }}
       />
+      {ocrMatches.length > 0 && (
+        <div className="ocr-search-layer" aria-hidden="true">
+          {ocrMatches.map((match, matchIdx) => {
+            const isActive = activeMatch === match;
+            return match.ocrBoxes!.map((box, boxIdx) => {
+              const attachRef = isActive && boxIdx === 0;
+              return (
+                <div
+                  key={`${matchIdx}-${boxIdx}`}
+                  ref={attachRef ? activeOcrBoxRef : undefined}
+                  className={`ocr-search-box ${isActive ? 'ocr-search-box-active' : ''}`}
+                  style={{
+                    left: `${box.x * 100}%`,
+                    top: `${box.y * 100}%`,
+                    width: `${box.width * 100}%`,
+                    height: `${box.height * 100}%`,
+                  }}
+                />
+              );
+            });
+          })}
+        </div>
+      )}
       {((ocrMode && !altHeld) || normalizedMarquee) && (
         <div
           className="ocr-overlay"
           onMouseDown={(e) => {
-            if (e.button !== 0 || e.altKey || leftPressRef.current) return;
-            window.getSelection()?.removeAllRanges();
-            const pt = getRelativePoint(e);
-            setMarquee({ startX: pt.x, startY: pt.y, endX: pt.x, endY: pt.y });
-          }}
-          onMouseMove={(e) => {
-            if (!marquee || leftPressRef.current) return;
-            const pt = getRelativePoint(e);
-            setMarquee((prev) => (prev ? { ...prev, endX: pt.x, endY: pt.y } : null));
-          }}
-          onMouseUp={(e) => {
-            if (e.button !== 0 || !marquee || leftPressRef.current) return;
-            const finished = marquee;
-            setMarquee(null);
-            captureOcrRegion(finished).catch(() => {});
-          }}
-          onMouseLeave={() => {
-            if (!marquee || leftPressRef.current) return;
-            const finished = marquee;
-            setMarquee(null);
-            captureOcrRegion(finished).catch(() => {});
+            if (e.button !== 0 || e.altKey || dragSessionRef.current) return;
+            beginMarqueeDrag(e.clientX, e.clientY, true);
           }}
         >
           {normalizedMarquee && (

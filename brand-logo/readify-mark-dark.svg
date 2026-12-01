@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Standalone Mark for Dark Surfaces (20%+ clear space preserved) -->
+  <path fill="#FFFFFF" d="
+    M 148 116 L 298 116 L 372 190 L 372 388 C 372 392.4 368.4 396 364 396 L 148 396 C 143.6 396 140 392.4 140 388 L 140 124 C 140 119.6 143.6 116 148 116 Z
+  "/>
+  <path fill="#D90429" d="
+    M 298 116 L 298 184 C 298 187.3 300.7 190 304 190 L 372 190 Z
+  "/>
+  <rect x="176" y="224" width="120" height="26" rx="4" fill="#0D0D0D"/>
+  <rect x="176" y="274" width="160" height="16" rx="3" fill="#0D0D0D"/>
+  <rect x="176" y="310" width="136" height="16" rx="3" fill="#6B6B72"/>
+  <rect x="176" y="346" width="92" height="16" rx="3" fill="#6B6B72"/>
+</svg>

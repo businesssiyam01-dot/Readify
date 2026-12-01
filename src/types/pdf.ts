@@ -39,15 +39,43 @@ export interface WindowState {
   isMaximized: boolean;
 }
 
-export interface OutlineNode {
-  title: string;
-  pageNumber: number | null;
-  items: OutlineNode[];
+export interface OcrWordBox {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface OcrSearchBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface OcrSearchPagePayload {
+  pngBytes: Uint8Array;
+  width: number;
+  height: number;
+}
+
+export interface OcrSearchPageResult {
+  words: OcrWordBox[];
+  error?: string;
+}
+
+export interface SearchMatchRange {
+  itemIndex: number;
+  start: number;
+  end: number;
 }
 
 export interface SearchMatch {
   pageNumber: number;
   itemIndices: number[];
+  ranges: SearchMatchRange[];
+  ocrBoxes?: OcrSearchBox[];
   query: string;
 }
 
@@ -58,6 +86,7 @@ export interface ElectronAPI {
   consumePendingPdf: () => Promise<LoadedPdfFile | null>;
   getSamplePdfs: () => Promise<WorkspacePdfItem[]>;
   recognizeImage: (payload: OcrPayload) => Promise<OcrResult>;
+  recognizeSearchPage: (payload: OcrSearchPagePayload) => Promise<OcrSearchPageResult>;
   cancelOcr: (requestId?: number) => Promise<void>;
   getOcrConfig: () => Promise<OcrConfig>;
   saveOcrConfig: (config: OcrConfig) => Promise<OcrConfig>;

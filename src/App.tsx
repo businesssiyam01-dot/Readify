@@ -8,6 +8,7 @@ import { FloatingToolbar } from './components/FloatingToolbar';
 import { SearchBar } from './components/SearchBar';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import { OcrResultModal } from './components/OcrResultModal';
+import { OcrSettingsModal } from './components/OcrSettingsModal';
 import { PasswordModal } from './components/PasswordModal';
 import { normalizeCopiedText } from './utils/bengaliNormalize';
 import {
@@ -26,6 +27,7 @@ import type {
 
 const RECENT_STORAGE_KEY = 'lumina_recent_pdfs_v1';
 const EMPTY_MATCHES: SearchMatch[] = [];
+const AUTO_MIXED_OCR_MAX_PAGES = 15;
 
 let initialPdfPromise: Promise<LoadedPdfFile | null> | null = null;
 function consumeInitialPdfOnce(): Promise<LoadedPdfFile | null> {
@@ -36,7 +38,7 @@ function consumeInitialPdfOnce(): Promise<LoadedPdfFile | null> {
 }
 
 export default function App() {
-  const [loadedFile, setLoadedFile] = useState<LoadedPdfFile | null>(null);
+  const [requestedFile, setRequestedFile] = useState<LoadedPdfFile | null>(null);
   const [workspacePdfs, setWorkspacePdfs] = useState<WorkspacePdfItem[]>([]);
   const [recentPdfs, setRecentPdfs] = useState<WorkspacePdfItem[]>(() => {
     try {
@@ -61,7 +63,18 @@ export default function App() {
   const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
   const [isSearching, setIsSearching] = useState(false);
+  const [ocrSearchProgress, setOcrSearchProgress] = useState<{
+    scanned: number;
+    total: number;
+  } | null>(null);
+  const [usedOcrSearch, setUsedOcrSearch] = useState(false);
+  const [canRunOcrSearch, setCanRunOcrSearch] = useState(false);
+  const [ocrSearchError, setOcrSearchError] = useState<string | null>(null);
   const [searchFocusTrigger, setSearchFocusTrigger] = useState(0);
+  const activeMatchRef = useRef<SearchMatch | null>(null);
+  const ocrSearchRunRef = useRef(0);
+  const pendingImagePagesRef = useRef<number[]>([]);
+  const pendingTextMatchesRef = useRef<SearchMatch[]>([]);
   const [fileNotice, setFileNotice] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -99,6 +112,8 @@ export default function App() {
     error: null,
   });
 
+  const [ocrSettingsOpen, setOcrSettingsOpen] = useState(false);
+
   const viewportRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const visibilityMap = useRef<Map<number, number>>(new Map());
@@ -108,7 +123,7 @@ export default function App() {
     null
   );
   const suppressAnchorUntilRef = useRef<number>(0);
-  const toolbarPinnedRef = useRef({ hovered: false, focused: false });
+  const toolbarPinnedRef = useRef({ hovered: false, focused: false, menuOpen: false });
   const toolbarHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toolbarVisibleRef = useRef(true);
   toolbarVisibleRef.current = toolbarVisible;
@@ -120,21 +135,28 @@ export default function App() {
     height: 792,
   });
 
+  const beforeActivateRef = useRef<(file: LoadedPdfFile) => void>(() => {});
+
   const {
+    activeFile: loadedFile,
     pdfDoc,
     numPages,
-    outline,
     loading,
     error,
     passwordPrompt,
     submitPassword,
     searchText,
-  } = usePdfDocument(loadedFile);
+    searchWithOcr,
+  } = usePdfDocument(requestedFile, (file) => beforeActivateRef.current(file));
 
   const cancelPasswordPrompt = useCallback(() => {
+    setRequestedFile(loadedFile);
+  }, [loadedFile]);
+
+  const goHomeFromError = useCallback(() => {
     pendingRestoreRef.current = null;
     setIsRestoringScroll(false);
-    setLoadedFile(null);
+    setRequestedFile(null);
   }, []);
 
   useEffect(() => {
@@ -163,11 +185,19 @@ export default function App() {
       clearTimeout(toolbarHideTimerRef.current);
       toolbarHideTimerRef.current = null;
     }
-    if (toolbarPinnedRef.current.hovered || toolbarPinnedRef.current.focused) {
+    if (
+      toolbarPinnedRef.current.hovered ||
+      toolbarPinnedRef.current.focused ||
+      toolbarPinnedRef.current.menuOpen
+    ) {
       return;
     }
     toolbarHideTimerRef.current = setTimeout(() => {
-      if (!toolbarPinnedRef.current.hovered && !toolbarPinnedRef.current.focused) {
+      if (
+        !toolbarPinnedRef.current.hovered &&
+        !toolbarPinnedRef.current.focused &&
+        !toolbarPinnedRef.current.menuOpen
+      ) {
         setToolbarVisible(false);
       }
     }, 2200);
@@ -186,6 +216,18 @@ export default function App() {
       scheduleToolbarHide();
     }
   }, [scheduleToolbarHide]);
+
+  const handleToolbarMenuOpenChange = useCallback(
+    (open: boolean) => {
+      toolbarPinnedRef.current.menuOpen = open;
+      if (open) {
+        revealToolbar();
+      } else {
+        scheduleToolbarHide();
+      }
+    },
+    [revealToolbar, scheduleToolbarHide]
+  );
 
   useEffect(() => {
     if (!pdfDoc) {
@@ -290,40 +332,40 @@ export default function App() {
     });
   }, []);
 
-  const activateLoadedFile = useCallback(
-    (file: LoadedPdfFile | null) => {
-      if (!file) return;
-      flushReadingState();
-      const saved = getReadingState(file);
+  beforeActivateRef.current = (file: LoadedPdfFile) => {
+    flushReadingState();
+    const saved = getReadingState(file);
 
-      visibilityMap.current.clear();
-      setSearchQuery('');
-      setSearchMatches([]);
+    visibilityMap.current.clear();
+    setSearchQuery('');
+    setSearchMatches([]);
 
-      if (saved) {
-        pendingRestoreRef.current = saved;
-        setIsRestoringScroll(true);
-        setCurrentPage(saved.page);
-        setScale(saved.scale);
-        setFitMode(saved.fitMode);
-        setViewMode(saved.viewMode);
-        setRotation(saved.rotation);
-      } else {
-        pendingRestoreRef.current = null;
-        setIsRestoringScroll(false);
-        setCurrentPage(1);
-        setScale(1);
-        setFitMode('custom');
-        setViewMode('continuous');
-        setRotation(0);
-        viewportRef.current?.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-      }
+    if (saved) {
+      pendingRestoreRef.current = saved;
+      setIsRestoringScroll(true);
+      setCurrentPage(saved.page);
+      setScale(saved.scale);
+      setFitMode(saved.fitMode);
+      setViewMode(saved.viewMode);
+      setRotation(saved.rotation);
+    } else {
+      pendingRestoreRef.current = null;
+      setIsRestoringScroll(false);
+      setCurrentPage(1);
+      setScale(1);
+      setFitMode('custom');
+      setViewMode('continuous');
+      setRotation(0);
+      viewportRef.current?.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    }
 
-      setLoadedFile(file);
-      recordRecent(file);
-    },
-    [flushReadingState, recordRecent]
-  );
+    recordRecent(file);
+  };
+
+  const activateLoadedFile = useCallback((file: LoadedPdfFile | null) => {
+    if (!file) return;
+    setRequestedFile(file);
+  }, []);
 
   const handleOpenDialog = useCallback(async () => {
     const file = await window.electronAPI?.openPdfDialog();
@@ -419,6 +461,12 @@ export default function App() {
     [captureScrollAnchor]
   );
 
+  const resetZoom = useCallback(() => {
+    captureScrollAnchor();
+    setFitMode('custom');
+    setScale(1);
+  }, [captureScrollAnchor]);
+
   const recalculateFitScale = useCallback(
     async (mode: FitMode) => {
       if (!pdfDoc || mode === 'custom') return;
@@ -429,7 +477,16 @@ export default function App() {
       const pageNum = Math.max(1, Math.min(pdfDoc.numPages, latestStateRef.current.currentPage));
       const page = await pdfDoc.getPage(pageNum);
       const rawViewport = page.getViewport({ scale: 1, rotation });
-      const targetViewportW = Math.max(300, workspaceEl.clientWidth - (sidebarOpen ? SIDEBAR_WIDTH : 0));
+      const cssSidebarW = parseInt(
+        getComputedStyle(workspaceEl).getPropertyValue('--sidebar-width'),
+        10
+      );
+      const effectiveSidebarW =
+        Number.isFinite(cssSidebarW) && cssSidebarW > 0 ? cssSidebarW : SIDEBAR_WIDTH;
+      const targetViewportW = Math.max(
+        300,
+        workspaceEl.clientWidth - (sidebarOpen ? effectiveSidebarW : 0)
+      );
       const availableW = Math.max(300, targetViewportW - 72);
       const availableH = Math.max(300, viewportEl.clientHeight - 132);
 
@@ -761,40 +818,186 @@ export default function App() {
   }, [flushReadingState]);
 
   const closeSearch = useCallback(() => {
+    ocrSearchRunRef.current += 1;
+    pendingImagePagesRef.current = [];
+    pendingTextMatchesRef.current = [];
     setSearchOpen(false);
     setSearchQuery('');
     setIsSearching(false);
+    setOcrSearchProgress(null);
+    setUsedOcrSearch(false);
+    setCanRunOcrSearch(false);
+    setOcrSearchError(null);
   }, []);
+
+  const applySearchProgress = useCallback(
+    (
+      matches: SearchMatch[],
+      startPage: number,
+      initialJumpedRef: { current: boolean }
+    ) => {
+      setSearchMatches(matches);
+      if (matches.length > 0) {
+        let nextIdx = -1;
+        const currentActive = activeMatchRef.current;
+        if (currentActive) {
+          nextIdx = matches.indexOf(currentActive);
+        }
+        if (nextIdx === -1) {
+          const forwardIdx = matches.findIndex((m) => m.pageNumber >= startPage);
+          nextIdx = forwardIdx !== -1 ? forwardIdx : 0;
+        }
+        const nextActive = matches[nextIdx];
+        activeMatchRef.current = nextActive ?? null;
+        setActiveMatchIdx(nextIdx);
+        if (!initialJumpedRef.current && nextActive) {
+          initialJumpedRef.current = true;
+          jumpToPage(nextActive.pageNumber);
+        }
+      } else {
+        activeMatchRef.current = null;
+        setActiveMatchIdx(0);
+      }
+    },
+    [jumpToPage]
+  );
+
+  const executeOcrSearch = useCallback(
+    async (
+      queryStr: string,
+      runId: number,
+      startPage: number,
+      pagesToScan: number[],
+      existingTextMatches: SearchMatch[]
+    ) => {
+      if (!pdfDoc || !queryStr.trim()) return;
+      if (!window.electronAPI?.recognizeSearchPage) {
+        setUsedOcrSearch(false);
+        setCanRunOcrSearch(false);
+        setOcrSearchError('Restart app for OCR');
+        return;
+      }
+      const scanTotal = pagesToScan.length > 0 ? pagesToScan.length : pdfDoc.numPages;
+      setUsedOcrSearch(true);
+      setCanRunOcrSearch(false);
+      setOcrSearchError(null);
+      setIsSearching(true);
+      setOcrSearchProgress({ scanned: 0, total: scanTotal });
+      const initialJumpedRef = { current: existingTextMatches.length > 0 };
+
+      try {
+        await searchWithOcr(queryStr, {
+          startPage,
+          rotation: latestStateRef.current.rotation,
+          pagesToScan: pagesToScan.length > 0 ? pagesToScan : undefined,
+          existingTextMatches,
+          shouldCancel: () => ocrSearchRunRef.current !== runId,
+          onProgress: ({ matches, scannedPages, totalPages }) => {
+            if (ocrSearchRunRef.current !== runId) return;
+            setOcrSearchProgress({ scanned: scannedPages, total: totalPages });
+            applySearchProgress(matches, startPage, initialJumpedRef);
+          },
+        });
+      } catch (err) {
+        if (ocrSearchRunRef.current === runId) {
+          setOcrSearchError(err instanceof Error ? err.message : 'OCR search error');
+        }
+      } finally {
+        if (ocrSearchRunRef.current === runId) {
+          setOcrSearchProgress(null);
+          setIsSearching(false);
+        }
+      }
+    },
+    [pdfDoc, searchWithOcr, applySearchProgress]
+  );
+
+  const handleManualOcrSearch = useCallback(() => {
+    if (!pdfDoc || !searchQuery.trim()) return;
+    const runId = ++ocrSearchRunRef.current;
+    executeOcrSearch(
+      searchQuery,
+      runId,
+      latestStateRef.current.currentPage,
+      pendingImagePagesRef.current,
+      pendingTextMatchesRef.current
+    );
+  }, [pdfDoc, searchQuery, executeOcrSearch]);
 
   useEffect(() => {
     let active = true;
+    const runId = ++ocrSearchRunRef.current;
+    pendingImagePagesRef.current = [];
+    pendingTextMatchesRef.current = [];
     if (!searchQuery.trim() || !pdfDoc) {
       setSearchMatches([]);
       setActiveMatchIdx(0);
       setIsSearching(false);
+      setOcrSearchProgress(null);
+      setUsedOcrSearch(false);
+      setCanRunOcrSearch(false);
+      setOcrSearchError(null);
       return;
     }
 
     setIsSearching(true);
+    setOcrSearchProgress(null);
+    setUsedOcrSearch(false);
+    setCanRunOcrSearch(false);
+    setOcrSearchError(null);
+    const startPage = latestStateRef.current.currentPage;
+    const initialJumpedRef = { current: false };
+    activeMatchRef.current = null;
+
     const timer = setTimeout(async () => {
       try {
-        const matches = await searchText(searchQuery, () => !active);
-        if (!active) return;
-        setSearchMatches(matches);
-        setActiveMatchIdx(0);
-        if (matches.length > 0) {
-          jumpToPage(matches[0].pageNumber);
+        const result = await searchText(searchQuery, {
+          startPage,
+          shouldCancel: () => !active || ocrSearchRunRef.current !== runId,
+          onProgress: ({ matches }) => {
+            if (!active || ocrSearchRunRef.current !== runId) return;
+            applySearchProgress(matches, startPage, initialJumpedRef);
+          },
+        });
+
+        if (!active || ocrSearchRunRef.current !== runId) return;
+
+        pendingImagePagesRef.current = result.imagePages;
+        pendingTextMatchesRef.current = result.matches;
+
+        if (!result.hasExtractableText) {
+          await executeOcrSearch(searchQuery, runId, startPage, [], []);
+          return;
+        }
+
+        if (result.imagePages.length > 0 && result.imagePages.length <= AUTO_MIXED_OCR_MAX_PAGES) {
+          await executeOcrSearch(
+            searchQuery,
+            runId,
+            startPage,
+            result.imagePages,
+            result.matches
+          );
+          return;
+        }
+
+        if (result.imagePages.length > AUTO_MIXED_OCR_MAX_PAGES) {
+          setCanRunOcrSearch(true);
         }
       } finally {
-        if (active) setIsSearching(false);
+        if (active && ocrSearchRunRef.current === runId) {
+          setOcrSearchProgress(null);
+          setIsSearching(false);
+        }
       }
     }, 180);
 
     return () => {
       active = false;
+      ocrSearchRunRef.current += 1;
       clearTimeout(timer);
     };
-  }, [searchQuery, pdfDoc, searchText, jumpToPage]);
+  }, [searchQuery, pdfDoc, searchText, executeOcrSearch, applySearchProgress]);
 
   useEffect(() => {
     return () => {
@@ -853,9 +1056,16 @@ export default function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.key === '-') {
         e.preventDefault();
         stepZoom(-0.15);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '0') {
+        if (pdfDoc) {
+          e.preventDefault();
+          resetZoom();
+        }
       } else if (e.key === 'Escape') {
         if (passwordPrompt) {
           cancelPasswordPrompt();
+        } else if (ocrSettingsOpen) {
+          setOcrSettingsOpen(false);
         } else if (ocrModal.open) {
           setOcrModal((prev) => ({ ...prev, open: false }));
         } else if (activeOcrRequestIdRef.current !== null) {
@@ -865,6 +1075,33 @@ export default function App() {
         } else if (searchOpen) {
           closeSearch();
         }
+      } else if (
+        pdfDoc &&
+        viewMode === 'single' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !passwordPrompt &&
+        !ocrSettingsOpen &&
+        !ocrModal.open
+      ) {
+        const target = e.target as HTMLElement | null;
+        const isEditable = Boolean(
+          target &&
+            (target.tagName === 'INPUT' ||
+              target.tagName === 'TEXTAREA' ||
+              target.tagName === 'SELECT' ||
+              target.isContentEditable)
+        );
+        if (!isEditable) {
+          if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+            e.preventDefault();
+            jumpToPage(latestStateRef.current.currentPage + 1);
+          } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+            e.preventDefault();
+            jumpToPage(latestStateRef.current.currentPage - 1);
+          }
+        }
       }
     };
     const handleKeyUp = (e: KeyboardEvent) => {
@@ -872,7 +1109,7 @@ export default function App() {
         setAltHeld(false);
         if (altSoloPress) {
           altSoloPress = false;
-          if (pdfDoc && !ocrModal.open) {
+          if (pdfDoc && !ocrModal.open && !ocrSettingsOpen && !passwordPrompt) {
             e.preventDefault();
             setOcrMode((v) => !v);
           }
@@ -904,9 +1141,13 @@ export default function App() {
     cancelPasswordPrompt,
     ocrMode,
     ocrModal.open,
+    ocrSettingsOpen,
     searchOpen,
     closeSearch,
     stepZoom,
+    resetZoom,
+    viewMode,
+    jumpToPage,
     cancelActiveOcr,
   ]);
 
@@ -1104,10 +1345,12 @@ export default function App() {
 
   const activeMatch =
     searchMatches.length > 0 ? searchMatches[activeMatchIdx] ?? null : null;
+  activeMatchRef.current = activeMatch;
 
   const stepSearchMatch = (delta: number) => {
     if (searchMatches.length === 0) return;
     const nextIdx = (activeMatchIdx + delta + searchMatches.length) % searchMatches.length;
+    activeMatchRef.current = searchMatches[nextIdx] ?? null;
     setActiveMatchIdx(nextIdx);
     jumpToPage(searchMatches[nextIdx].pageNumber);
   };
@@ -1122,6 +1365,8 @@ export default function App() {
     <div
       className={`app-shell ${pdfDoc && sidebarOpen ? 'sidebar-open' : ''}`}
       onDragOver={(e) => {
+        const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes('Files');
+        if (!hasFiles) return;
         e.preventDefault();
         setIsDragging(true);
       }}
@@ -1160,9 +1405,14 @@ export default function App() {
           matchCount={searchMatches.length}
           activeIndex={activeMatchIdx}
           isSearching={isSearching}
+          ocrProgress={ocrSearchProgress}
+          usedOcrSearch={usedOcrSearch}
+          canRunOcrSearch={canRunOcrSearch}
+          ocrError={ocrSearchError}
           focusTrigger={searchFocusTrigger}
           onPrev={() => stepSearchMatch(-1)}
           onNext={() => stepSearchMatch(1)}
+          onRunOcrSearch={handleManualOcrSearch}
           onClose={closeSearch}
         />
       )}
@@ -1183,7 +1433,6 @@ export default function App() {
                 pdfDoc={pdfDoc}
                 numPages={numPages}
                 currentPage={currentPage}
-                outline={outline}
                 isOpen={sidebarOpen}
                 onSelectPage={jumpToPage}
               />
@@ -1193,15 +1442,33 @@ export default function App() {
               className={`pdf-viewport ${isRestoringScroll ? 'restoring-scroll' : ''}`}
               ref={viewportRef}
             >
-              {loading && (
+              {loading && !pdfDoc && (
                 <div style={{ margin: 'auto', textAlign: 'center', color: 'var(--text-secondary)' }}>
                   Rendering PDF pages...
                 </div>
               )}
 
               {error && (
-                <div style={{ margin: 'auto', textAlign: 'center', color: '#f87171' }}>
-                  Could not open PDF: {error}
+                <div className="pdf-error-card" role="alert">
+                  <AlertCircle size={26} style={{ color: '#f87171' }} />
+                  <div className="pdf-error-title">Could not open PDF</div>
+                  <div className="pdf-error-msg">{error}</div>
+                  <div className="pdf-error-actions">
+                    <button
+                      type="button"
+                      className="glass-btn"
+                      onClick={goHomeFromError}
+                    >
+                      Back to Home
+                    </button>
+                    <button
+                      type="button"
+                      className="glass-btn-primary"
+                      onClick={handleOpenDialog}
+                    >
+                      Open Another PDF
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -1248,15 +1515,21 @@ export default function App() {
           onJumpPage={jumpToPage}
           onZoomIn={() => stepZoom(0.15)}
           onZoomOut={() => stepZoom(-0.15)}
+          onResetZoom={resetZoom}
           onSetFitMode={(mode) => {
-            setFitMode(mode);
-            recalculateFitScale(mode);
+            if (fitMode === mode) {
+              recalculateFitScale(mode);
+            } else {
+              setFitMode(mode);
+            }
           }}
           onRotate={() => setRotation((r) => (r + 90) % 360)}
           onToggleViewMode={() =>
             setViewMode((m) => (m === 'continuous' ? 'single' : 'continuous'))
           }
           onToggleOcrMode={() => setOcrMode((v) => !v)}
+          onOpenOcrSettings={() => setOcrSettingsOpen(true)}
+          onMenuOpenChange={handleToolbarMenuOpenChange}
           onHoverChange={(hovered) => {
             toolbarPinnedRef.current.hovered = hovered;
             if (hovered) {
@@ -1353,6 +1626,27 @@ export default function App() {
           onScanAgain={() => {
             setOcrModal((prev) => ({ ...prev, open: false }));
             setOcrMode(true);
+          }}
+        />
+      )}
+
+      {ocrSettingsOpen && (
+        <OcrSettingsModal
+          onClose={() => setOcrSettingsOpen(false)}
+          onSaved={(saved) => {
+            if (activeOcrRequestIdRef.current !== null) return;
+            if (ocrToastTimerRef.current) clearTimeout(ocrToastTimerRef.current);
+            setOcrToast({
+              visible: true,
+              status: 'copied',
+              message:
+                saved.mode === 'ai'
+                  ? saved.apiKey
+                    ? 'Gemini API settings saved'
+                    : 'OCR set to Gemini AI (no API key — using offline fallback)'
+                  : 'OCR switched to Offline mode',
+            });
+            scheduleOcrToastHide(2400);
           }}
         />
       )}

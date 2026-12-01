@@ -6,6 +6,7 @@ const {
   getOcrConfig,
   saveOcrConfig,
   recognizePngPayload,
+  recognizePageForSearch,
   cancelOcrRequest,
   terminateOcrWorker,
 } = require('./ocrService.cjs');
@@ -218,7 +219,7 @@ function listWorkspacePdfs() {
   return results.slice(0, 12);
 }
 
-const MIN_WINDOW_WORKAREA_RATIO = 0.65;
+const MIN_WINDOW_WORKAREA_RATIO = 0.5;
 
 function getMinWindowSizeForWorkArea(workArea) {
   return {
@@ -262,9 +263,11 @@ function createWindow(initialFilePath = null) {
   }
 
   const disableGpu = process.argv.includes('--disable-gpu');
+  const appIconPath = path.join(__dirname, '..', 'brand-logo', 'exports', 'icon.ico');
 
   const win = new BrowserWindow({
     title: 'Readify',
+    ...(fs.existsSync(appIconPath) ? { icon: appIconPath } : {}),
     width: initialWidth,
     height: initialHeight,
     ...(typeof initialX === 'number' && typeof initialY === 'number'
@@ -543,6 +546,10 @@ app.whenReady().then(() => {
 
   ipcMain.handle('ocr:recognize', async (_event, payload) => {
     return recognizePngPayload(payload);
+  });
+
+  ipcMain.handle('ocr:recognize-search-page', async (_event, payload) => {
+    return recognizePageForSearch(payload);
   });
 
   ipcMain.handle('ocr:cancel', async (_event, requestId) => {

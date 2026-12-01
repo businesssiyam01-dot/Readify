@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Copy, ScanText, Settings, Sparkles, WifiOff, X } from 'lucide-react';
+import { Check, Copy, ScanText, Settings, X } from 'lucide-react';
+import { OcrSettingsPanel } from './OcrSettingsModal';
 import type { OcrConfig } from '../types/pdf';
 
 interface OcrResultModalProps {
@@ -31,6 +32,7 @@ export const OcrResultModal: React.FC<OcrResultModalProps> = ({
   const [attentionBlink, setAttentionBlink] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const blinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevLoadingRef = useRef(loading);
 
   useEffect(() => {
     return () => {
@@ -57,7 +59,9 @@ export const OcrResultModal: React.FC<OcrResultModalProps> = ({
 
   useEffect(() => {
     setEditedText(text);
-    if (text && !loading && !error) {
+    const finishedLoading = prevLoadingRef.current && !loading;
+    prevLoadingRef.current = loading;
+    if (finishedLoading && text && !error) {
       navigator.clipboard.writeText(text).then(() => setCopied(true)).catch(() => {});
     }
   }, [text, loading, error]);
@@ -71,9 +75,13 @@ export const OcrResultModal: React.FC<OcrResultModalProps> = ({
 
   const handleCopy = async () => {
     if (!editedText) return;
-    await navigator.clipboard.writeText(editedText);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard.writeText(editedText);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setCopied(false);
+    }
   };
 
   const handleSaveConfig = async (next: OcrConfig) => {
@@ -137,43 +145,14 @@ export const OcrResultModal: React.FC<OcrResultModalProps> = ({
         </div>
 
         {showSettings && (
-          <div className="ocr-settings-panel">
-            <div className="ocr-mode-pills">
-              <button
-                className={`ocr-mode-pill ${config.mode === 'ai' ? 'active' : ''}`}
-                onClick={() => handleSaveConfig({ ...config, mode: 'ai' })}
-              >
-                <Sparkles size={13} />
-                <span>Gemini AI (99%)</span>
-              </button>
-              <button
-                className={`ocr-mode-pill ${config.mode === 'offline' ? 'active' : ''}`}
-                onClick={() => handleSaveConfig({ ...config, mode: 'offline' })}
-              >
-                <WifiOff size={13} />
-                <span>Offline</span>
-              </button>
-            </div>
-
-            {config.mode === 'ai' && (
-              <div style={{ display: 'flex', gap: 6 }}>
-                <input
-                  type="password"
-                  className="ocr-key-input"
-                  placeholder="Paste Google AI Studio API Key"
-                  value={config.apiKey}
-                  onChange={(e) => setConfig((prev) => ({ ...prev, apiKey: e.target.value }))}
-                />
-                <button
-                  className="ocr-btn-secondary"
-                  style={{ height: 32, padding: '0 10px', fontSize: 12 }}
-                  onClick={() => handleSaveConfig(config)}
-                >
-                  {savedNotice ? 'Saved' : 'Save'}
-                </button>
-              </div>
-            )}
-          </div>
+          <OcrSettingsPanel
+            config={config}
+            onSelectMode={(mode) => handleSaveConfig({ ...config, mode })}
+            onApiKeyChange={(apiKey) => setConfig((prev) => ({ ...prev, apiKey }))}
+            showInlineSave
+            savedNotice={savedNotice}
+            onInlineSave={() => handleSaveConfig(config)}
+          />
         )}
 
         {loading ? (
