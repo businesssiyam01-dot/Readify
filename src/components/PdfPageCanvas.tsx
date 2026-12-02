@@ -18,6 +18,7 @@ interface PdfPageCanvasProps {
   onCancelOcrMode?: () => void;
   onOcrCapture: (payload: OcrPayload) => void;
   onBecomeVisible?: (pageNumber: number, ratio: number) => void;
+  onProgrammaticScroll?: () => void;
   registerRef?: (pageNumber: number, el: HTMLDivElement | null) => void;
 }
 
@@ -43,6 +44,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   onCancelOcrMode,
   onOcrCapture,
   onBecomeVisible,
+  onProgrammaticScroll,
   registerRef,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -55,6 +57,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   const [isWithinCacheWindow, setIsWithinCacheWindow] = useState(false);
   const [hasBitmap, setHasBitmap] = useState(false);
   const [renderVersion, setRenderVersion] = useState(0);
+  const [baseRenderVersion, setBaseRenderVersion] = useState(0);
   const [textVersion, setTextVersion] = useState(0);
   const [marquee, setMarquee] = useState<SelectionRect | null>(null);
   const lastRenderedRef = useRef<{
@@ -110,6 +113,13 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     setHasBitmap(false);
     lastRenderedRef.current = null;
     textBuiltForRef.current = null;
+    textDivsRef.current = [];
+    highlightedSpansRef.current.clear();
+    lastScrolledMatchRef.current = { match: null, textVersion: 0 };
+    lastScrolledOcrMatchRef.current = null;
+    if (textLayerRef.current) {
+      textLayerRef.current.replaceChildren();
+    }
     if (cachedPageRef.current && cachedPageRef.current.pdfDoc !== pdfDoc) {
       try {
         cachedPageRef.current.page.cleanup();
@@ -362,6 +372,9 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       };
       setHasBitmap(true);
       setRenderVersion((v) => v + 1);
+      if (!isUpgradePass) {
+        setBaseRenderVersion((v) => v + 1);
+      }
     }
 
     const startQueuedRender = () => {
@@ -506,7 +519,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       if (timerHandle !== null) clearTimeout(timerHandle);
       textLayerInstance?.cancel();
     };
-  }, [pdfDoc, pageNumber, renderScale, rotation, isNearViewport, renderVersion, altHeld, pageMatches.length]);
+  }, [pdfDoc, pageNumber, renderScale, rotation, isNearViewport, baseRenderVersion, altHeld, pageMatches.length]);
 
   // Apply exact character-range search highlights inside PDF.js TextLayer spans
   useEffect(() => {
@@ -602,23 +615,25 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
           lastScrolledMatchRef.current.textVersion !== textVersion)
       ) {
         lastScrolledMatchRef.current = { match: activeMatch, textVersion };
+        onProgrammaticScroll?.();
         firstActiveMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     } else if (lastScrolledMatchRef.current.match !== null) {
       lastScrolledMatchRef.current = { match: null, textVersion };
     }
-  }, [pageMatches, activeMatch, pageNumber, textVersion]);
+  }, [pageMatches, activeMatch, pageNumber, textVersion, onProgrammaticScroll]);
 
   useEffect(() => {
     if (activeMatch?.pageNumber === pageNumber && activeMatch.ocrBoxes?.length) {
       if (lastScrolledOcrMatchRef.current !== activeMatch && activeOcrBoxRef.current) {
         lastScrolledOcrMatchRef.current = activeMatch;
+        onProgrammaticScroll?.();
         activeOcrBoxRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     } else if (lastScrolledOcrMatchRef.current !== null) {
       lastScrolledOcrMatchRef.current = null;
     }
-  }, [activeMatch, pageNumber, pageMatches]);
+  }, [activeMatch, pageNumber, pageMatches, onProgrammaticScroll]);
 
   // Preprocess crop into crisp high-contrast black-on-white for maximum Bengali+English OCR accuracy
   const preprocessForOcr = (ctx: CanvasRenderingContext2D, w: number, h: number) => {

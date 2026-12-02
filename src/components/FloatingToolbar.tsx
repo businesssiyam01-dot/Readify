@@ -173,6 +173,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           className="page-input"
           value={pageInput}
           onChange={(e) => setPageInput(e.target.value)}
+          onBlur={() => setPageInput(String(currentPage))}
           aria-label="Page number"
         />
         <span>/ {numPages}</span>

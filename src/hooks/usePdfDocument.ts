@@ -83,11 +83,18 @@ const PDF_RANGE_CHUNK_SIZE = 256 * 1024;
 
 class ElectronPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
   private readonly filePath: string;
+  private readonly onReadError?: (err: Error) => void;
   private aborted = false;
 
-  constructor(length: number, initialData: Uint8Array, filePath: string) {
+  constructor(
+    length: number,
+    initialData: Uint8Array,
+    filePath: string,
+    onReadError?: (err: Error) => void
+  ) {
     super(length, initialData, false);
     this.filePath = filePath;
+    this.onReadError = onReadError;
   }
 
   requestDataRange(begin: number, end: number) {
@@ -95,11 +102,22 @@ class ElectronPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
     window.electronAPI
       ?.readPdfRange(this.filePath, begin, end)
       .then((chunk) => {
-        if (!this.aborted && chunk) {
-          this.onDataRange(begin, chunk);
+        if (this.aborted) return;
+        const expectedMin = end > begin ? 1 : 0;
+        if (!chunk || chunk.byteLength < expectedMin) {
+          this.abort();
+          this.onReadError?.(new Error('Failed to read PDF data from disk'));
+          return;
         }
+        this.onDataRange(begin, chunk);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (this.aborted) return;
+        this.abort();
+        this.onReadError?.(
+          err instanceof Error ? err : new Error('Failed to read PDF data from disk')
+        );
+      });
   }
 
   abort() {
@@ -174,10 +192,35 @@ export function usePdfDocument(
     async function loadDocument(file: LoadedPdfFile) {
       setLoading(true);
       setError(null);
+      const rangeErrHolder: { current: Error | null } = { current: null };
+      let committedDoc: pdfjsLib.PDFDocumentProxy | null = null;
       try {
         if (file.initialChunk && file.path && window.electronAPI?.readPdfRange) {
           const initialCopy = new Uint8Array(file.initialChunk);
-          const transport = new ElectronPdfRangeTransport(file.size, initialCopy, file.path);
+          const transport = new ElectronPdfRangeTransport(
+            file.size,
+            initialCopy,
+            file.path,
+            (err) => {
+              if (cancelled || rangeErrHolder.current) return;
+              rangeErrHolder.current = err;
+              if (committedDoc) {
+                if (committedRef.current?.doc === committedDoc) {
+                  committedRef.current = null;
+                }
+                committedDoc.destroy().catch(() => {});
+                pageTextCacheRef.current = { doc: null, pages: new Map() };
+                ocrPageCacheRef.current = { doc: null, pages: new Map() };
+                inFlightOcrRef.current = { doc: null, tasks: new Map() };
+                setError(err.message);
+                setActiveFile(null);
+                setPdfDoc(null);
+                setNumPages(0);
+              } else {
+                activeTask?.destroy().catch(() => {});
+              }
+            }
+          );
           activeTask = pdfjsLib.getDocument({
             length: file.size,
             range: transport,
@@ -210,6 +253,11 @@ export function usePdfDocument(
           await doc.destroy();
           return;
         }
+        if (rangeErrHolder.current) {
+          await doc.destroy();
+          throw rangeErrHolder.current;
+        }
+        committedDoc = doc;
         passwordCallbackRef.current = null;
         setPasswordPrompt(null);
         const prev = committedRef.current;
@@ -234,7 +282,12 @@ export function usePdfDocument(
           pageTextCacheRef.current = { doc: null, pages: new Map() };
           ocrPageCacheRef.current = { doc: null, pages: new Map() };
           inFlightOcrRef.current = { doc: null, tasks: new Map() };
-          setError(err instanceof Error ? err.message : 'Failed to load PDF');
+          const msg = rangeErrHolder.current
+            ? rangeErrHolder.current.message
+            : err instanceof Error
+              ? err.message
+              : 'Failed to load PDF';
+          setError(msg);
           setActiveFile(null);
           setPdfDoc(null);
           setNumPages(0);

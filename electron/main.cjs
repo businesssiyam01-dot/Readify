@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, nativeTheme, Menu, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, nativeTheme, Menu, screen, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const koffi = require('koffi');
@@ -574,6 +574,12 @@ app.whenReady().then(() => {
 
   ipcMain.handle('ocr:save-config', async (_event, config) => {
     return saveOcrConfig(config);
+  });
+
+  ipcMain.handle('clipboard:write-text', async (_event, text) => {
+    if (typeof text !== 'string') return false;
+    clipboard.writeText(text);
+    return true;
   });
 
   ipcMain.handle('window:get-state', async (event) => {

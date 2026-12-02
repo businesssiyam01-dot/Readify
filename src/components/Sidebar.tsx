@@ -52,6 +52,9 @@ const ThumbnailItem: React.FC<ThumbnailItemProps> = React.memo(({
     setRendered(false);
     setIsNearViewport(false);
     if (canvasRef.current) {
+      canvasRef.current.width = 0;
+      canvasRef.current.height = 0;
+      canvasRef.current.style.width = '';
       canvasRef.current.style.height = '';
     }
   }, [pdfDoc, pageNumber]);
@@ -252,14 +255,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   }, [estimatedThumbHeight, scrollActiveThumbIntoView]);
 
-  const handleThumbRendered = useCallback(
-    (pageNum: number) => {
-      if (pageNum === currentPage || performance.now() < keepActiveCenteredUntilRef.current) {
-        requestAnimationFrame(() => scrollActiveThumbIntoView('auto'));
-      }
-    },
-    [currentPage, scrollActiveThumbIntoView]
-  );
+  const currentPageRef = useRef(currentPage);
+  currentPageRef.current = currentPage;
+  const scrollActiveThumbIntoViewRef = useRef(scrollActiveThumbIntoView);
+  scrollActiveThumbIntoViewRef.current = scrollActiveThumbIntoView;
+
+  const handleThumbRendered = useCallback((pageNum: number) => {
+    if (
+      pageNum === currentPageRef.current ||
+      performance.now() < keepActiveCenteredUntilRef.current
+    ) {
+      requestAnimationFrame(() => scrollActiveThumbIntoViewRef.current('auto'));
+    }
+  }, []);
 
   return (
     <aside className={`sidebar ${isOpen ? 'open' : 'collapsed'}`} aria-hidden={!isOpen}>

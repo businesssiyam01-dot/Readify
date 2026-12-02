@@ -7,12 +7,19 @@ const PRE_BASE_RE = new RegExp(
   'g'
 );
 
+interface ExtraOwnerRange {
+  owner: number;
+  start: number;
+  end: number;
+}
+
 interface CharTrack {
   text: string;
   chars: string[];
   owners: number[];
   starts: number[];
   ends: number[];
+  extras: Array<ExtraOwnerRange | null>;
 }
 
 /**
@@ -29,6 +36,7 @@ function normalizeWithOwners(
   const owners: number[] = [];
   const starts: number[] = [];
   const ends: number[] = [];
+  const extras: Array<ExtraOwnerRange | null> = [];
 
   for (let i = 0; i < rawChars.length; i++) {
     const ch = rawChars[i];
@@ -37,12 +45,18 @@ function normalizeWithOwners(
     // Normalize common NFD Bengali nukta letters (য়, ড়, ঢ়) into NFC so single owner tracks cleanly
     const next = rawChars[i + 1];
     if (next === '\u09bc') {
-      const mergedEnd = rawOwners[i + 1] === rawOwners[i] ? rawEnds[i + 1] : rawEnds[i];
+      const sameOwner = rawOwners[i + 1] === rawOwners[i];
+      const mergedEnd = sameOwner ? rawEnds[i + 1] : rawEnds[i];
+      const extra =
+        !sameOwner && rawOwners[i + 1] >= 0
+          ? { owner: rawOwners[i + 1], start: rawStarts[i + 1], end: rawEnds[i + 1] }
+          : null;
       if (ch === '\u09af') {
         chars.push('\u09df');
         owners.push(rawOwners[i]);
         starts.push(rawStarts[i]);
         ends.push(mergedEnd);
+        extras.push(extra);
         i++;
         continue;
       }
@@ -51,6 +65,7 @@ function normalizeWithOwners(
         owners.push(rawOwners[i]);
         starts.push(rawStarts[i]);
         ends.push(mergedEnd);
+        extras.push(extra);
         i++;
         continue;
       }
@@ -59,6 +74,7 @@ function normalizeWithOwners(
         owners.push(rawOwners[i]);
         starts.push(rawStarts[i]);
         ends.push(mergedEnd);
+        extras.push(extra);
         i++;
         continue;
       }
@@ -68,6 +84,7 @@ function normalizeWithOwners(
     owners.push(rawOwners[i]);
     starts.push(rawStarts[i]);
     ends.push(rawEnds[i]);
+    extras.push(null);
   }
 
   for (let pass = 0; pass < 10; pass++) {
@@ -79,13 +96,20 @@ function normalizeWithOwners(
     const nextOwners: number[] = [];
     const nextStarts: number[] = [];
     const nextEnds: number[] = [];
+    const nextExtras: Array<ExtraOwnerRange | null> = [];
     let cursor = 0;
 
-    const pushAt = (idx: number, overrideChar?: string, overrideEnd?: number) => {
+    const pushAt = (
+      idx: number,
+      overrideChar?: string,
+      overrideEnd?: number,
+      overrideExtra?: ExtraOwnerRange | null
+    ) => {
       nextChars.push(overrideChar ?? chars[idx]);
       nextOwners.push(owners[idx]);
       nextStarts.push(starts[idx]);
       nextEnds.push(overrideEnd ?? ends[idx]);
+      nextExtras.push(overrideExtra !== undefined ? overrideExtra : extras[idx]);
     };
 
     let m: RegExpExecArray | null;
@@ -106,11 +130,15 @@ function normalizeWithOwners(
       for (let k = clusterStart; k < clusterEnd; k++) pushAt(k);
 
       if (preSign === '\u09c7' && aaSign === '\u09be') {
-        const mergedEnd =
-          owners[clusterEnd] === owners[preIdx]
-            ? Math.max(ends[preIdx], ends[clusterEnd])
-            : ends[preIdx];
-        pushAt(preIdx, '\u09cb', mergedEnd); // ে + C + া -> C + ো
+        const sameOwner = owners[clusterEnd] === owners[preIdx];
+        const mergedEnd = sameOwner
+          ? Math.max(ends[preIdx], ends[clusterEnd])
+          : ends[preIdx];
+        const extra =
+          !sameOwner && owners[clusterEnd] >= 0
+            ? { owner: owners[clusterEnd], start: starts[clusterEnd], end: ends[clusterEnd] }
+            : extras[preIdx];
+        pushAt(preIdx, '\u09cb', mergedEnd, extra); // ে + C + া -> C + ো
       } else {
         pushAt(preIdx);
         if (aaSign) {
@@ -129,13 +157,15 @@ function normalizeWithOwners(
     owners.length = 0;
     starts.length = 0;
     ends.length = 0;
+    extras.length = 0;
     chars.push(...nextChars);
     owners.push(...nextOwners);
     starts.push(...nextStarts);
     ends.push(...nextEnds);
+    extras.push(...nextExtras);
   }
 
-  return { text: chars.join(''), chars, owners, starts, ends };
+  return { text: chars.join(''), chars, owners, starts, ends, extras };
 }
 
 /**
@@ -166,29 +196,45 @@ function collectMatches(
   needle: string,
   owners: number[],
   starts: number[],
-  ends: number[]
+  ends: number[],
+  extras: Array<ExtraOwnerRange | null>,
+  isValidMatch?: (foundAt: number, matchLen: number) => boolean
 ): PageTextMatch[] {
   if (!needle || haystack.length < needle.length) return [];
   const matches: PageTextMatch[] = [];
   let pos = 0;
 
+  const mergeRange = (
+    rangeMap: Map<number, { start: number; end: number }>,
+    owner: number,
+    s: number,
+    e: number
+  ) => {
+    if (owner < 0 || e <= s) return;
+    const existing = rangeMap.get(owner);
+    if (existing) {
+      if (s < existing.start) existing.start = s;
+      if (e > existing.end) existing.end = e;
+    } else {
+      rangeMap.set(owner, { start: s, end: e });
+    }
+  };
+
   while (pos <= haystack.length - needle.length) {
     const foundAt = haystack.indexOf(needle, pos);
     if (foundAt === -1) break;
 
+    if (isValidMatch && !isValidMatch(foundAt, needle.length)) {
+      pos = foundAt + 1;
+      continue;
+    }
+
     const rangeMap = new Map<number, { start: number; end: number }>();
     for (let k = foundAt; k < foundAt + needle.length; k++) {
-      const owner = owners[k];
-      if (owner < 0) continue;
-      const s = starts[k];
-      const e = ends[k];
-      if (e <= s) continue;
-      const existing = rangeMap.get(owner);
-      if (existing) {
-        if (s < existing.start) existing.start = s;
-        if (e > existing.end) existing.end = e;
-      } else {
-        rangeMap.set(owner, { start: s, end: e });
+      mergeRange(rangeMap, owners[k], starts[k], ends[k]);
+      const extra = extras[k];
+      if (extra) {
+        mergeRange(rangeMap, extra.owner, extra.start, extra.end);
       }
     }
 
@@ -207,6 +253,37 @@ function collectMatches(
   return matches;
 }
 
+const WORD_BOUNDARY_CHAR_RE = /[\s.,;:!?()[\]{}"'“”‘’/\\|—–\-।]/;
+const STRIPPED_TRAILING_RE = /[\u09bf\u09c7\u09c8\u09cd]/;
+
+function isWordStartInChars(chars: string[], idx: number): boolean {
+  if (idx <= 0) return true;
+  return WORD_BOUNDARY_CHAR_RE.test(chars[idx - 1]);
+}
+
+function isWordEndInChars(chars: string[], idx: number): boolean {
+  let nextIdx = idx + 1;
+  while (nextIdx < chars.length) {
+    const ch = chars[nextIdx];
+    if (STRIPPED_TRAILING_RE.test(ch)) {
+      if (ch === '\u09cd' && (chars[nextIdx + 1] === '\u09af' || chars[nextIdx + 1] === '\u09b0')) {
+        nextIdx += 2;
+      } else {
+        nextIdx += 1;
+      }
+      continue;
+    }
+    // Allow combining vowel sign separated by a single space in spaced headings (e.g. "ব ে স ি ক")
+    if (/\s/.test(ch) && nextIdx + 1 < chars.length && STRIPPED_TRAILING_RE.test(chars[nextIdx + 1])) {
+      nextIdx += 1;
+      continue;
+    }
+    break;
+  }
+  if (nextIdx >= chars.length) return true;
+  return WORD_BOUNDARY_CHAR_RE.test(chars[nextIdx]);
+}
+
 /**
  * Builds a fault-tolerant search skeleton for broken-conjunct Bengali PDFs & spaced headings:
  * strips virama/conjunct tails (্য, ্র, র্), pre-base vowels (ি, ে, ৈ), whitespace,
@@ -216,17 +293,22 @@ function buildSearchSkeleton(
   chars: string[],
   owners: number[],
   starts: number[],
-  ends: number[]
+  ends: number[],
+  extras: Array<ExtraOwnerRange | null>
 ): {
   skeleton: string;
   skeletonOwners: number[];
   skeletonStarts: number[];
   skeletonEnds: number[];
+  skeletonExtras: Array<ExtraOwnerRange | null>;
+  skeletonSourceIndices: number[];
 } {
   const outChars: string[] = [];
   const outOwners: number[] = [];
   const outStarts: number[] = [];
   const outEnds: number[] = [];
+  const outExtras: Array<ExtraOwnerRange | null> = [];
+  const outSourceIndices: number[] = [];
 
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i].toLowerCase();
@@ -260,6 +342,8 @@ function buildSearchSkeleton(
       outOwners.push(owners[i]);
       outStarts.push(starts[i]);
       outEnds.push(ends[i]);
+      outExtras.push(extras[i]);
+      outSourceIndices.push(i);
       continue;
     }
 
@@ -268,6 +352,8 @@ function buildSearchSkeleton(
       outOwners.push(owners[i]);
       outStarts.push(starts[i]);
       outEnds.push(ends[i]);
+      outExtras.push(extras[i]);
+      outSourceIndices.push(i);
     }
   }
 
@@ -276,6 +362,8 @@ function buildSearchSkeleton(
     skeletonOwners: outOwners,
     skeletonStarts: outStarts,
     skeletonEnds: outEnds,
+    skeletonExtras: outExtras,
+    skeletonSourceIndices: outSourceIndices,
   };
 }
 
@@ -338,7 +426,7 @@ export function findNormalizedPageMatches(
     }
   }
 
-  const { text, chars, owners, starts, ends } = normalizeWithOwners(
+  const { text, chars, owners, starts, ends, extras } = normalizeWithOwners(
     rawChars,
     rawOwners,
     rawStarts,
@@ -350,6 +438,7 @@ export function findNormalizedPageMatches(
   const exactOwners: number[] = [];
   const exactStarts: number[] = [];
   const exactEnds: number[] = [];
+  const exactExtras: Array<ExtraOwnerRange | null> = [];
   let prevWasSpace = false;
   for (let i = 0; i < chars.length; i++) {
     const isSpace = /\s/.test(chars[i]);
@@ -359,6 +448,7 @@ export function findNormalizedPageMatches(
         exactOwners.push(owners[i]);
         exactStarts.push(starts[i]);
         exactEnds.push(ends[i]);
+        exactExtras.push(extras[i]);
         prevWasSpace = true;
       }
     } else {
@@ -367,6 +457,7 @@ export function findNormalizedPageMatches(
         exactOwners.push(owners[i]);
         exactStarts.push(starts[i]);
         exactEnds.push(ends[i]);
+        exactExtras.push(extras[i]);
       }
       prevWasSpace = false;
     }
@@ -377,35 +468,57 @@ export function findNormalizedPageMatches(
     needle,
     exactOwners,
     exactStarts,
-    exactEnds
+    exactEnds,
+    exactExtras
   );
 
   // Smart offline fuzzy fallback for broken Bengali conjuncts & spaced English headings
   const queryChars = cleanedQuery.split('');
   const queryZeros = new Array<number>(queryChars.length).fill(0);
+  const queryNullExtras = new Array<ExtraOwnerRange | null>(queryChars.length).fill(null);
   const { skeleton: skeletonNeedle } = buildSearchSkeleton(
     queryChars,
     queryZeros,
     queryZeros,
-    queryZeros
+    queryZeros,
+    queryNullExtras
   );
 
   if (skeletonNeedle.length < 3) {
     return exactMatches;
   }
 
-  const { skeleton, skeletonOwners, skeletonStarts, skeletonEnds } = buildSearchSkeleton(
-    chars,
-    owners,
-    starts,
-    ends
-  );
+  const {
+    skeleton,
+    skeletonOwners,
+    skeletonStarts,
+    skeletonEnds,
+    skeletonExtras,
+    skeletonSourceIndices,
+  } = buildSearchSkeleton(chars, owners, starts, ends, extras);
+
+  const isFuzzyBoundaryValid = (foundAt: number, matchLen: number): boolean => {
+    const firstCharIdx = skeletonSourceIndices[foundAt];
+    const lastCharIdx = skeletonSourceIndices[foundAt + matchLen - 1];
+    let crossesWhitespace = false;
+    for (let k = firstCharIdx; k <= lastCharIdx; k++) {
+      if (/\s/.test(chars[k])) {
+        crossesWhitespace = true;
+        break;
+      }
+    }
+    if (!crossesWhitespace) return true;
+    return isWordStartInChars(chars, firstCharIdx) && isWordEndInChars(chars, lastCharIdx);
+  };
+
   const fuzzyMatches = collectMatches(
     skeleton,
     skeletonNeedle,
     skeletonOwners,
     skeletonStarts,
-    skeletonEnds
+    skeletonEnds,
+    skeletonExtras,
+    isFuzzyBoundaryValid
   );
 
   if (exactMatches.length === 0) {

@@ -378,6 +378,14 @@ async function recognizePngPayload(payload) {
         const reason = err instanceof Error ? err.message : 'AI unavailable';
         console.warn('[Readify OCR] Gemini fallback:', reason);
         const fallback = await recognizeWithTesseract(cleanPng, controller.signal);
+        if (controller.signal.aborted) {
+          return {
+            text: '',
+            confidence: 0,
+            engine: 'offline',
+            cancelled: true,
+          };
+        }
         return {
           ...fallback,
           fallbackReason: reason,
@@ -385,7 +393,16 @@ async function recognizePngPayload(payload) {
       }
     }
 
-    return await recognizeWithTesseract(cleanPng, controller.signal);
+    const result = await recognizeWithTesseract(cleanPng, controller.signal);
+    if (controller.signal.aborted) {
+      return {
+        text: '',
+        confidence: 0,
+        engine: 'offline',
+        cancelled: true,
+      };
+    }
+    return result;
   } catch (err) {
     if (controller.signal.aborted || err?.name === 'AbortError') {
       return {

@@ -37,13 +37,35 @@ function consumeInitialPdfOnce(): Promise<LoadedPdfFile | null> {
   return initialPdfPromise;
 }
 
+function rotateNormalizedBox(
+  box: { x: number; y: number; width: number; height: number },
+  deltaDeg: number
+) {
+  if (deltaDeg === 90) {
+    return { x: 1 - (box.y + box.height), y: box.x, width: box.height, height: box.width };
+  }
+  if (deltaDeg === 180) {
+    return {
+      x: 1 - (box.x + box.width),
+      y: 1 - (box.y + box.height),
+      width: box.width,
+      height: box.height,
+    };
+  }
+  if (deltaDeg === 270) {
+    return { x: box.y, y: 1 - (box.x + box.width), width: box.height, height: box.width };
+  }
+  return box;
+}
+
 export default function App() {
   const [requestedFile, setRequestedFile] = useState<LoadedPdfFile | null>(null);
   const [workspacePdfs, setWorkspacePdfs] = useState<WorkspacePdfItem[]>([]);
   const [recentPdfs, setRecentPdfs] = useState<WorkspacePdfItem[]>(() => {
     try {
       const raw = localStorage.getItem(RECENT_STORAGE_KEY);
-      return raw ? JSON.parse(raw) : [];
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }
@@ -149,20 +171,35 @@ export default function App() {
     searchWithOcr,
   } = usePdfDocument(requestedFile, (file) => beforeActivateRef.current(file));
 
+  const cancelActiveOcr = useCallback(() => {
+    ocrCaptureSeqRef.current += 1;
+    if (ocrToastTimerRef.current) clearTimeout(ocrToastTimerRef.current);
+    const pendingId = activeOcrRequestIdRef.current;
+    activeOcrRequestIdRef.current = null;
+    if (pendingId !== null) {
+      window.electronAPI?.cancelOcr?.(pendingId).catch(() => {});
+    }
+    setOcrToast(null);
+  }, []);
+
   const cancelPasswordPrompt = useCallback(() => {
     setRequestedFile(loadedFile);
+    window.electronAPI?.setHasDocument?.(Boolean(loadedFile));
   }, [loadedFile]);
 
   const goHomeFromError = useCallback(() => {
+    cancelActiveOcr();
+    setOcrMode(false);
+    setOcrModal((prev) => ({ ...prev, open: false }));
     pendingRestoreRef.current = null;
     setIsRestoringScroll(false);
     setRequestedFile(null);
-  }, []);
+  }, [cancelActiveOcr]);
 
   useEffect(() => {
     document.title = loadedFile?.name ? `${loadedFile.name} — Readify` : 'Readify';
-    window.electronAPI?.setHasDocument?.(Boolean(loadedFile));
-  }, [loadedFile]);
+    window.electronAPI?.setHasDocument?.(Boolean(loadedFile || passwordPrompt));
+  }, [loadedFile, passwordPrompt]);
 
   useEffect(() => {
     if (!pdfDoc) return;
@@ -334,6 +371,9 @@ export default function App() {
 
   beforeActivateRef.current = (file: LoadedPdfFile) => {
     flushReadingState();
+    cancelActiveOcr();
+    setOcrMode(false);
+    setOcrModal((prev) => ({ ...prev, open: false }));
     const saved = getReadingState(file);
 
     visibilityMap.current.clear();
@@ -912,6 +952,51 @@ export default function App() {
     [pdfDoc, searchWithOcr, applySearchProgress]
   );
 
+  const extendProgrammaticScroll = useCallback(() => {
+    programmaticScrollUntilRef.current = Math.max(
+      programmaticScrollUntilRef.current,
+      performance.now() + 650
+    );
+  }, []);
+
+  const prevRotationRef = useRef<{ doc: typeof pdfDoc; rotation: number }>({
+    doc: null,
+    rotation,
+  });
+
+  useEffect(() => {
+    const prev = prevRotationRef.current;
+    prevRotationRef.current = { doc: pdfDoc, rotation };
+    if (!pdfDoc || prev.doc !== pdfDoc || prev.rotation === rotation) return;
+
+    const delta = ((rotation - prev.rotation) % 360 + 360) % 360;
+    if (delta === 0) return;
+
+    setSearchMatches((prevMatches) => {
+      let changed = false;
+      const nextMatches = prevMatches.map((m) => {
+        if (!m.ocrBoxes?.length) return m;
+        changed = true;
+        return {
+          ...m,
+          ocrBoxes: m.ocrBoxes.map((box) => rotateNormalizedBox(box, delta)),
+        };
+      });
+      return changed ? nextMatches : prevMatches;
+    });
+
+    if (ocrSearchProgress !== null && searchQuery.trim()) {
+      const runId = ++ocrSearchRunRef.current;
+      executeOcrSearch(
+        searchQuery,
+        runId,
+        latestStateRef.current.currentPage,
+        pendingImagePagesRef.current,
+        pendingTextMatchesRef.current
+      );
+    }
+  }, [pdfDoc, rotation, ocrSearchProgress, searchQuery, executeOcrSearch]);
+
   const handleManualOcrSearch = useCallback(() => {
     if (!pdfDoc || !searchQuery.trim()) return;
     const runId = ++ocrSearchRunRef.current;
@@ -1005,17 +1090,6 @@ export default function App() {
     };
   }, []);
 
-  const cancelActiveOcr = useCallback(() => {
-    ocrCaptureSeqRef.current += 1;
-    if (ocrToastTimerRef.current) clearTimeout(ocrToastTimerRef.current);
-    const pendingId = activeOcrRequestIdRef.current;
-    activeOcrRequestIdRef.current = null;
-    if (pendingId !== null) {
-      window.electronAPI?.cancelOcr?.(pendingId).catch(() => {});
-    }
-    setOcrToast(null);
-  }, []);
-
   useEffect(() => {
     let altSoloPress = false;
 
@@ -1051,13 +1125,17 @@ export default function App() {
           setSidebarOpen((v) => !v);
         }
       } else if ((e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) {
-        e.preventDefault();
-        stepZoom(0.15);
+        if (pdfDoc && !passwordPrompt && !ocrSettingsOpen && !ocrModal.open) {
+          e.preventDefault();
+          stepZoom(0.15);
+        }
       } else if ((e.ctrlKey || e.metaKey) && e.key === '-') {
-        e.preventDefault();
-        stepZoom(-0.15);
+        if (pdfDoc && !passwordPrompt && !ocrSettingsOpen && !ocrModal.open) {
+          e.preventDefault();
+          stepZoom(-0.15);
+        }
       } else if ((e.ctrlKey || e.metaKey) && e.key === '0') {
-        if (pdfDoc) {
+        if (pdfDoc && !passwordPrompt && !ocrSettingsOpen && !ocrModal.open) {
           e.preventDefault();
           resetZoom();
         }
@@ -1171,7 +1249,7 @@ export default function App() {
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
-      if (!pdfDoc) return;
+      if (!pdfDoc || passwordPrompt || ocrSettingsOpen || ocrModal.open) return;
 
       let dy = e.deltaY;
       if (e.deltaMode === 1) dy *= 16;
@@ -1193,7 +1271,7 @@ export default function App() {
       window.removeEventListener('wheel', onWheel);
       if (pinchRafId) cancelAnimationFrame(pinchRafId);
     };
-  }, [pdfDoc, captureScrollAnchor]);
+  }, [pdfDoc, captureScrollAnchor, passwordPrompt, ocrSettingsOpen, ocrModal.open]);
 
   const handleActivateOcrMode = useCallback(() => {
     setOcrMode(true);
@@ -1241,10 +1319,19 @@ export default function App() {
       if (text.trim().length > 0) {
         let copied = false;
         try {
-          await navigator.clipboard.writeText(text);
-          copied = true;
+          if (window.electronAPI?.writeClipboardText) {
+            copied = await window.electronAPI.writeClipboardText(text);
+          } else {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          }
         } catch {
-          copied = false;
+          try {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          } catch {
+            copied = false;
+          }
         }
         if (seq !== ocrCaptureSeqRef.current) return;
         setOcrToast({
@@ -1493,6 +1580,7 @@ export default function App() {
                     onBecomeVisible={
                       viewMode === 'continuous' ? handlePageVisibility : undefined
                     }
+                    onProgrammaticScroll={extendProgrammaticScroll}
                     registerRef={registerPageRef}
                   />
                 ))}

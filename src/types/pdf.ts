@@ -90,6 +90,7 @@ export interface ElectronAPI {
   cancelOcr: (requestId?: number) => Promise<void>;
   getOcrConfig: () => Promise<OcrConfig>;
   saveOcrConfig: (config: OcrConfig) => Promise<OcrConfig>;
+  writeClipboardText?: (text: string) => Promise<boolean>;
   windowControl: (action: 'minimize' | 'maximize' | 'close') => Promise<void>;
   getWindowState: () => Promise<WindowState>;
   setHasDocument?: (hasDoc: boolean) => void;
