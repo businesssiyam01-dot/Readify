@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getOcrConfig: () => ipcRenderer.invoke('ocr:get-config'),
   saveOcrConfig: (config) => ipcRenderer.invoke('ocr:save-config', config),
   writeClipboardText: (text) => ipcRenderer.invoke('clipboard:write-text', text),
+  openExternalUrl: (url) => ipcRenderer.invoke('shell:open-external', url),
   windowControl: (action) => ipcRenderer.invoke('window:control', action),
   getWindowState: () => ipcRenderer.invoke('window:get-state'),
   setHasDocument: (hasDoc) => ipcRenderer.send('window:set-has-doc', Boolean(hasDoc)),

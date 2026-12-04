@@ -91,6 +91,7 @@ export interface ElectronAPI {
   getOcrConfig: () => Promise<OcrConfig>;
   saveOcrConfig: (config: OcrConfig) => Promise<OcrConfig>;
   writeClipboardText?: (text: string) => Promise<boolean>;
+  openExternalUrl?: (url: string) => Promise<boolean>;
   windowControl: (action: 'minimize' | 'maximize' | 'close') => Promise<void>;
   getWindowState: () => Promise<WindowState>;
   setHasDocument?: (hasDoc: boolean) => void;

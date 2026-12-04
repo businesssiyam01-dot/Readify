@@ -1581,6 +1581,7 @@ export default function App() {
                       viewMode === 'continuous' ? handlePageVisibility : undefined
                     }
                     onProgrammaticScroll={extendProgrammaticScroll}
+                    onJumpToPage={jumpToPage}
                     registerRef={registerPageRef}
                   />
                 ))}

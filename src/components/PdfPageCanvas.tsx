@@ -1,7 +1,14 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import type { OcrPayload, SearchMatch } from '../types/pdf';
 import { schedulePdfRender } from '../utils/renderQueue';
+import {
+  extractPdfAnnotationLinks,
+  extractPlainTextLinks,
+  openExternalUrl,
+  resolveInternalLinkPage,
+  type PdfLinkTarget,
+} from '../utils/pdfLinks';
 
 interface PdfPageCanvasProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
@@ -19,6 +26,7 @@ interface PdfPageCanvasProps {
   onOcrCapture: (payload: OcrPayload) => void;
   onBecomeVisible?: (pageNumber: number, ratio: number) => void;
   onProgrammaticScroll?: () => void;
+  onJumpToPage?: (pageNumber: number) => void;
   registerRef?: (pageNumber: number, el: HTMLDivElement | null) => void;
 }
 
@@ -45,6 +53,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   onOcrCapture,
   onBecomeVisible,
   onProgrammaticScroll,
+  onJumpToPage,
   registerRef,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -59,6 +68,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   const [renderVersion, setRenderVersion] = useState(0);
   const [baseRenderVersion, setBaseRenderVersion] = useState(0);
   const [textVersion, setTextVersion] = useState(0);
+  const [annotationLinks, setAnnotationLinks] = useState<PdfLinkTarget[]>([]);
+  const [plainTextLinks, setPlainTextLinks] = useState<PdfLinkTarget[]>([]);
   const [marquee, setMarquee] = useState<SelectionRect | null>(null);
   const lastRenderedRef = useRef<{
     pdfDoc: pdfjsLib.PDFDocumentProxy;
@@ -111,6 +122,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   useEffect(() => {
     setBaseSize(null);
     setHasBitmap(false);
+    setAnnotationLinks([]);
+    setPlainTextLinks([]);
     lastRenderedRef.current = null;
     textBuiltForRef.current = null;
     textDivsRef.current = [];
@@ -233,6 +246,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       textLayerDiv.replaceChildren();
     }
     setHasBitmap(false);
+    setAnnotationLinks([]);
+    setPlainTextLinks([]);
     textDivsRef.current = [];
     lastRenderedRef.current = null;
     textBuiltForRef.current = null;
@@ -520,6 +535,50 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       textLayerInstance?.cancel();
     };
   }, [pdfDoc, pageNumber, renderScale, rotation, isNearViewport, baseRenderVersion, altHeld, pageMatches.length]);
+
+  // Extract embedded PDF link annotations once the page is near viewport and rendered
+  useEffect(() => {
+    if (!isNearViewport || !hasBitmap) return;
+    let cancelled = false;
+
+    const loadAnnotations = async () => {
+      let page: pdfjsLib.PDFPageProxy;
+      if (cachedPageRef.current && cachedPageRef.current.pdfDoc === pdfDoc) {
+        page = cachedPageRef.current.page;
+      } else {
+        page = await pdfDoc.getPage(pageNumber);
+        if (cancelled) return;
+        cachedPageRef.current = { pdfDoc, page };
+      }
+
+      const links = await extractPdfAnnotationLinks(page, rotation);
+      if (!cancelled) {
+        setAnnotationLinks(links);
+      }
+    };
+
+    loadAnnotations().catch(() => {
+      if (!cancelled) setAnnotationLinks([]);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfDoc, pageNumber, rotation, isNearViewport, hasBitmap]);
+
+  // Detect plain-text URLs (https://, http://, www.) in the built TextLayer
+  useEffect(() => {
+    if (!isNearViewport || textVersion === 0) {
+      setPlainTextLinks([]);
+      return;
+    }
+    const textLayerDiv = textLayerRef.current;
+    if (!textLayerDiv || textDivsRef.current.length === 0) {
+      setPlainTextLinks([]);
+      return;
+    }
+    setPlainTextLinks(extractPlainTextLinks(textDivsRef.current, textLayerDiv, annotationLinks));
+  }, [isNearViewport, textVersion, annotationLinks]);
 
   // Apply exact character-range search highlights inside PDF.js TextLayer spans
   useEffect(() => {
@@ -870,6 +929,31 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
 
   const allowNativeTextSelect = altHeld && !normalizedMarquee;
   const ocrMatches = pageMatches.filter((m) => m.ocrBoxes && m.ocrBoxes.length > 0);
+  const allLinks = useMemo(
+    () => [...annotationLinks, ...plainTextLinks],
+    [annotationLinks, plainTextLinks]
+  );
+
+  const handleLinkClick = (
+    e: React.MouseEvent<HTMLAnchorElement>,
+    link: PdfLinkTarget
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (link.kind === 'external' && link.url) {
+      openExternalUrl(link.url).catch(() => {});
+      return;
+    }
+    if (link.kind === 'internal') {
+      resolveInternalLinkPage(pdfDoc, link, pageNumber)
+        .then((targetPage) => {
+          if (targetPage !== null) {
+            onJumpToPage?.(targetPage);
+          }
+        })
+        .catch(() => {});
+    }
+  };
 
   return (
     <div
@@ -893,6 +977,40 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
         className="textLayer"
         style={{ pointerEvents: allowNativeTextSelect ? 'auto' : 'none' }}
       />
+      {allLinks.length > 0 && (
+        <div
+          className={`pdf-link-layer ${
+            ocrMode || altHeld || normalizedMarquee ? 'is-disabled' : ''
+          }`}
+        >
+          {allLinks.map((link) => {
+            const label =
+              link.kind === 'external' && link.url
+                ? link.url
+                : 'Jump to destination in document';
+            return (
+              <a
+                key={link.id}
+                href={link.kind === 'external' && link.url ? link.url : '#'}
+                className={`pdf-link-hit ${link.source === 'text' ? 'pdf-link-hit--text' : ''}`}
+                style={{
+                  left: `${link.rect.left * 100}%`,
+                  top: `${link.rect.top * 100}%`,
+                  width: `${link.rect.width * 100}%`,
+                  height: `${link.rect.height * 100}%`,
+                }}
+                draggable={false}
+                title={label}
+                aria-label={label}
+                onMouseDown={(e) => {
+                  if (e.button === 0) e.stopPropagation();
+                }}
+                onClick={(e) => handleLinkClick(e, link)}
+              />
+            );
+          })}
+        </div>
+      )}
       {ocrMatches.length > 0 && (
         <div className="ocr-search-layer" aria-hidden="true">
           {ocrMatches.map((match, matchIdx) => {

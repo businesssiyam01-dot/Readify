@@ -108,13 +108,25 @@ function resetBrokenOcrWorker(expectedPromise, brokenWorker) {
   }
 }
 
+function resolveUnpackedPath(resolvedPath) {
+  const unpacked = resolvedPath.replace(
+    `${path.sep}app.asar${path.sep}`,
+    `${path.sep}app.asar.unpacked${path.sep}`
+  );
+  return fs.existsSync(unpacked) ? unpacked : resolvedPath;
+}
+
 async function getOcrWorker() {
   if (!workerPromise) {
     let createdWorker = null;
     const currentPromise = (async () => {
       const langPath = ensureTessdataDir();
+      const workerPath = resolveUnpackedPath(
+        require.resolve('tesseract.js/src/worker-script/node/index.js')
+      );
       const worker = await createWorker('ben+eng', 1, {
         langPath,
+        workerPath,
         cacheMethod: 'none',
         errorHandler: (err) => {
           console.error('[Readify OCR] Tesseract worker error:', err);

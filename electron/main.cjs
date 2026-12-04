@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, nativeTheme, Menu, screen, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, nativeTheme, Menu, screen, clipboard, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const koffi = require('koffi');
@@ -10,6 +10,34 @@ const {
   cancelOcrRequest,
   terminateOcrWorker,
 } = require('./ocrService.cjs');
+
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+
+function sanitizeExternalUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  const candidate = /^www\./i.test(trimmed) ? `https://${trimmed}` : trimmed;
+  try {
+    const parsed = new URL(candidate);
+    if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol)) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+async function openExternalSafely(rawUrl) {
+  const safeUrl = sanitizeExternalUrl(rawUrl);
+  if (!safeUrl) return false;
+  try {
+    await shell.openExternal(safeUrl);
+    return true;
+  } catch (err) {
+    console.warn('[Readify] Failed to open external URL:', err);
+    return false;
+  }
+}
 
 const windows = new Map(); // windowId -> { win, rendererReady, pendingFilePath, hasLoadedPdf }
 let pendingInitialPdfPaths = extractPdfPathsFromArgv(process.argv);
@@ -446,15 +474,54 @@ function createWindow(initialFilePath = null) {
   screen.on('display-added', syncWindowMinimumSize);
   screen.on('display-removed', syncWindowMinimumSize);
 
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    openExternalSafely(url);
+    return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, url) => {
+    const isLocalDev = !isProdMode && url.startsWith(devServerUrl);
+    const isLocalFile = url.startsWith('file://');
+    if (isLocalDev || isLocalFile) return;
+    event.preventDefault();
+    openExternalSafely(url);
+  });
+
   win.webContents.on('context-menu', (_event, params) => {
-    if (params.selectionText && params.selectionText.trim().length > 0) {
-      const ctxMenu = Menu.buildFromTemplate([
+    const safeLinkUrl = sanitizeExternalUrl(params.linkURL);
+    const hasSelection = Boolean(params.selectionText && params.selectionText.trim().length > 0);
+    if (!safeLinkUrl && !hasSelection) return;
+
+    const template = [];
+    if (safeLinkUrl) {
+      template.push(
+        {
+          label: 'Open Link in Browser',
+          click: () => {
+            openExternalSafely(safeLinkUrl);
+          },
+        },
+        {
+          label: 'Copy Link Address',
+          click: () => {
+            clipboard.writeText(safeLinkUrl);
+          },
+        }
+      );
+      if (hasSelection) {
+        template.push({ type: 'separator' });
+      }
+    }
+    if (hasSelection) {
+      template.push(
         { role: 'copy', label: 'Copy' },
         { type: 'separator' },
-        { role: 'selectAll', label: 'Select All' },
-      ]);
-      ctxMenu.popup({ window: win });
+        { role: 'selectAll', label: 'Select All' }
+      );
     }
+
+    const ctxMenu = Menu.buildFromTemplate(template);
+    ctxMenu.popup({ window: win });
   });
 
   win.webContents.on('did-start-loading', () => {
@@ -580,6 +647,10 @@ app.whenReady().then(() => {
     if (typeof text !== 'string') return false;
     clipboard.writeText(text);
     return true;
+  });
+
+  ipcMain.handle('shell:open-external', async (_event, url) => {
+    return openExternalSafely(url);
   });
 
   ipcMain.handle('window:get-state', async (event) => {
