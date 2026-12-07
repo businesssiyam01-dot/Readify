@@ -1,6 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
-import type { OcrPayload, SearchMatch } from '../types/pdf';
+import { Highlighter, Copy } from 'lucide-react';
+import type {
+  AnnotationTool,
+  HighlighterMode,
+  InkAnnotation,
+  OcrPayload,
+  PageAnnotation,
+  PdfPoint,
+  SearchMatch,
+} from '../types/pdf';
 import { schedulePdfRender } from '../utils/renderQueue';
 import {
   extractPdfAnnotationLinks,
@@ -9,6 +18,17 @@ import {
   resolveInternalLinkPage,
   type PdfLinkTarget,
 } from '../utils/pdfLinks';
+import {
+  buildSmoothSvgPath,
+  createAnnotationId,
+  extractReadifyAnnotations,
+  extractSelectionPdfRects,
+  HIGHLIGHTER_OPACITY,
+  hitTestAnnotation,
+  MARKER_OPACITY,
+  pdfPointToViewport,
+  viewportPointToPdf,
+} from '../utils/annotations';
 
 interface PdfPageCanvasProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
@@ -21,6 +41,18 @@ interface PdfPageCanvasProps {
   activeMatch: SearchMatch | null;
   ocrMode: boolean;
   altHeld?: boolean;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  optionalContentConfigPromise?: Promise<any>;
+  pageAnnotations: PageAnnotation[];
+  activeTool: AnnotationTool;
+  highlighterMode: HighlighterMode;
+  highlighterColor: string;
+  highlighterWidth: number;
+  markerColor: string;
+  markerWidth: number;
+  onHydratePageAnnotations?: (pageNumber: number, annotations: PageAnnotation[]) => void;
+  onAddAnnotation?: (pageNumber: number, annotation: PageAnnotation) => void;
+  onRemoveAnnotations?: (pageNumber: number, annotationIds: string[]) => void;
   onActivateOcrMode: () => void;
   onCancelOcrMode?: () => void;
   onOcrCapture: (payload: OcrPayload) => void;
@@ -48,6 +80,17 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   activeMatch,
   ocrMode,
   altHeld = false,
+  optionalContentConfigPromise,
+  pageAnnotations,
+  activeTool,
+  highlighterMode,
+  highlighterColor,
+  highlighterWidth,
+  markerColor,
+  markerWidth,
+  onHydratePageAnnotations,
+  onAddAnnotation,
+  onRemoveAnnotations,
   onActivateOcrMode,
   onCancelOcrMode,
   onOcrCapture,
@@ -71,6 +114,11 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   const [annotationLinks, setAnnotationLinks] = useState<PdfLinkTarget[]>([]);
   const [plainTextLinks, setPlainTextLinks] = useState<PdfLinkTarget[]>([]);
   const [marquee, setMarquee] = useState<SelectionRect | null>(null);
+  const [pageProxyVersion, setPageProxyVersion] = useState(0);
+  const [pendingErasedIds, setPendingErasedIds] = useState<Set<string>>(() => new Set());
+  const [selectionPill, setSelectionPill] = useState<{ x: number; y: number } | null>(null);
+  const liveStrokePathRef = useRef<SVGPathElement | null>(null);
+  const cleanupAnnotationListenersRef = useRef<(() => void) | null>(null);
   const lastRenderedRef = useRef<{
     pdfDoc: pdfjsLib.PDFDocumentProxy;
     scale: number;
@@ -124,6 +172,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     setHasBitmap(false);
     setAnnotationLinks([]);
     setPlainTextLinks([]);
+    setSelectionPill(null);
     lastRenderedRef.current = null;
     textBuiltForRef.current = null;
     textDivsRef.current = [];
@@ -315,6 +364,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
         page = await pdfDoc.getPage(pageNumber);
         if (cancelled) return;
         cachedPageRef.current = { pdfDoc, page };
+        setPageProxyVersion((v) => v + 1);
       }
 
       const unitViewport = page.getViewport({ scale: 1, rotation });
@@ -355,7 +405,11 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
         if (!offCtx) return;
         offCtx.setTransform(effectiveDpr, 0, 0, effectiveDpr, 0, 0);
 
-        renderTask = page.render({ canvasContext: offCtx, viewport });
+        renderTask = page.render({
+          canvasContext: offCtx,
+          viewport,
+          ...(optionalContentConfigPromise ? { optionalContentConfigPromise } : {}),
+        });
         await renderTask.promise;
         if (cancelled) {
           offscreen.width = 0;
@@ -374,7 +428,11 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
         canvas.height = targetH;
         ctx.setTransform(effectiveDpr, 0, 0, effectiveDpr, 0, 0);
 
-        renderTask = page.render({ canvasContext: ctx, viewport });
+        renderTask = page.render({
+          canvasContext: ctx,
+          viewport,
+          ...(optionalContentConfigPromise ? { optionalContentConfigPromise } : {}),
+        });
         await renderTask.promise;
         if (cancelled) return;
       }
@@ -506,7 +564,10 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       setTextVersion((v) => v + 1);
     };
 
-    const needsImmediateText = altHeld || pageMatches.length > 0;
+    const needsImmediateText =
+      altHeld ||
+      pageMatches.length > 0 ||
+      (activeTool === 'highlighter' && highlighterMode === 'text');
     if (needsImmediateText) {
       buildTextLayer().catch(() => {});
     } else {
@@ -534,9 +595,9 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       if (timerHandle !== null) clearTimeout(timerHandle);
       textLayerInstance?.cancel();
     };
-  }, [pdfDoc, pageNumber, renderScale, rotation, isNearViewport, baseRenderVersion, altHeld, pageMatches.length]);
+  }, [pdfDoc, pageNumber, renderScale, rotation, isNearViewport, baseRenderVersion, altHeld, pageMatches.length, activeTool, highlighterMode]);
 
-  // Extract embedded PDF link annotations once the page is near viewport and rendered
+  // Extract embedded PDF link annotations & Readify saved annotations once the page is near viewport and rendered
   useEffect(() => {
     if (!isNearViewport || !hasBitmap) return;
     let cancelled = false;
@@ -549,12 +610,18 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
         page = await pdfDoc.getPage(pageNumber);
         if (cancelled) return;
         cachedPageRef.current = { pdfDoc, page };
+        setPageProxyVersion((v) => v + 1);
       }
 
-      const links = await extractPdfAnnotationLinks(page, rotation);
-      if (!cancelled) {
-        setAnnotationLinks(links);
-      }
+      const rawAnnotations = await page.getAnnotations({ intent: 'display' });
+      if (cancelled) return;
+
+      const links = await extractPdfAnnotationLinks(page, rotation, rawAnnotations);
+      if (cancelled) return;
+      setAnnotationLinks(links);
+
+      const savedReadifyAnnotations = extractReadifyAnnotations(rawAnnotations);
+      onHydratePageAnnotations?.(pageNumber, savedReadifyAnnotations);
     };
 
     loadAnnotations().catch(() => {
@@ -564,7 +631,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     return () => {
       cancelled = true;
     };
-  }, [pdfDoc, pageNumber, rotation, isNearViewport, hasBitmap]);
+  }, [pdfDoc, pageNumber, rotation, isNearViewport, hasBitmap, onHydratePageAnnotations]);
 
   // Detect plain-text URLs (https://, http://, www.) in the built TextLayer
   useEffect(() => {
@@ -807,8 +874,25 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     return () => {
       cleanupDragListenersRef.current?.();
       cleanupDragListenersRef.current = null;
+      cleanupAnnotationListenersRef.current?.();
+      cleanupAnnotationListenersRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    cleanupAnnotationListenersRef.current?.();
+    cleanupAnnotationListenersRef.current = null;
+    if (liveStrokePathRef.current) {
+      liveStrokePathRef.current.removeAttribute('d');
+    }
+    setPendingErasedIds((prev) => (prev.size > 0 ? new Set() : prev));
+  }, [activeTool, highlighterMode, pdfDoc, pageNumber]);
+
+  const currentViewport = useMemo(() => {
+    const cached = cachedPageRef.current;
+    if (!cached || cached.pdfDoc !== pdfDoc) return null;
+    return cached.page.getViewport({ scale, rotation });
+  }, [pdfDoc, pageNumber, scale, rotation, pageProxyVersion]);
 
   const getRelativeClientPoint = (clientX: number, clientY: number) => {
     const box = containerRef.current?.getBoundingClientRect();
@@ -816,6 +900,247 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     return {
       x: Math.max(0, Math.min(box.width, clientX - box.left)),
       y: Math.max(0, Math.min(box.height, clientY - box.top)),
+    };
+  };
+
+  const commitTextSelectionHighlight = useCallback(
+    (clearSelectionAfter: boolean) => {
+      const sel = window.getSelection();
+      const layer = textLayerRef.current;
+      const container = containerRef.current;
+      if (!sel || sel.isCollapsed || !layer || !container || !currentViewport) return false;
+      const anchorNode = sel.anchorNode;
+      const focusNode = sel.focusNode;
+      if (!anchorNode || !focusNode || !layer.contains(anchorNode) || !layer.contains(focusNode)) {
+        return false;
+      }
+
+      const range = sel.getRangeAt(0);
+      const rects = extractSelectionPdfRects(range, container, currentViewport);
+      if (rects.length === 0) return false;
+
+      onAddAnnotation?.(pageNumber, {
+        id: createAnnotationId(),
+        kind: 'highlight',
+        tool: 'highlighter',
+        color: highlighterColor,
+        opacity: HIGHLIGHTER_OPACITY,
+        rects,
+      });
+
+      if (clearSelectionAfter) {
+        sel.removeAllRanges();
+        setSelectionPill(null);
+      }
+      return true;
+    },
+    [currentViewport, highlighterColor, onAddAnnotation, pageNumber]
+  );
+
+  // Handle text-selection highlighting & quick selection pill
+  useEffect(() => {
+    const layer = textLayerRef.current;
+    if (!layer) return;
+
+    const isTextHighlight = activeTool === 'highlighter' && highlighterMode === 'text' && !altHeld && !ocrMode;
+    const isAltSelect = activeTool === 'none' && !ocrMode;
+    if (!isTextHighlight && !isAltSelect) {
+      setSelectionPill(null);
+      return;
+    }
+
+    const handleMouseUp = () => {
+      requestAnimationFrame(() => {
+        const sel = window.getSelection();
+        const container = containerRef.current;
+        if (!sel || sel.isCollapsed || !container || !layer.contains(sel.anchorNode) || !layer.contains(sel.focusNode)) {
+          setSelectionPill(null);
+          return;
+        }
+        if (sel.toString().trim().length === 0) {
+          setSelectionPill(null);
+          return;
+        }
+
+        if (isTextHighlight) {
+          commitTextSelectionHighlight(true);
+          return;
+        }
+
+        if (isAltSelect && altHeld) {
+          const range = sel.getRangeAt(0);
+          const rRect = range.getBoundingClientRect();
+          const cRect = container.getBoundingClientRect();
+          if (rRect.width > 1 && rRect.height > 1) {
+            setSelectionPill({
+              x: Math.max(60, Math.min(cRect.width - 60, rRect.left - cRect.left + rRect.width / 2)),
+              y: Math.max(8, rRect.top - cRect.top - 8),
+            });
+          }
+        }
+      });
+    };
+
+    const handleSelectionChange = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !layer.contains(sel.anchorNode)) {
+        setSelectionPill(null);
+      }
+    };
+
+    window.addEventListener('mouseup', handleMouseUp);
+    document.addEventListener('selectionchange', handleSelectionChange);
+    return () => {
+      window.removeEventListener('mouseup', handleMouseUp);
+      document.removeEventListener('selectionchange', handleSelectionChange);
+    };
+  }, [activeTool, highlighterMode, altHeld, ocrMode, commitTextSelectionHighlight]);
+
+  const beginInkStroke = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || e.altKey || !currentViewport) return;
+    const isHighlighterBrush = activeTool === 'highlighter' && highlighterMode === 'brush';
+    const isMarker = activeTool === 'marker';
+    if (!isHighlighterBrush && !isMarker) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    window.getSelection()?.removeAllRanges();
+    cleanupAnnotationListenersRef.current?.();
+
+    const startPt = getRelativeClientPoint(e.clientX, e.clientY);
+    const points: PdfPoint[] = [startPt];
+    const strokeColor = isHighlighterBrush ? highlighterColor : markerColor;
+    const strokeOpacity = isHighlighterBrush ? HIGHLIGHTER_OPACITY : MARKER_OPACITY;
+    const strokeWidthPdf = isHighlighterBrush ? highlighterWidth : markerWidth;
+    const strokeWidthPx = Math.max(1, strokeWidthPdf * scale);
+
+    const applyLivePath = (pts: PdfPoint[]) => {
+      const pathEl = liveStrokePathRef.current;
+      if (!pathEl) return;
+      pathEl.setAttribute('d', buildSmoothSvgPath(pts));
+      pathEl.setAttribute('stroke', strokeColor);
+      pathEl.setAttribute('stroke-opacity', String(strokeOpacity));
+      pathEl.setAttribute('stroke-width', String(strokeWidthPx));
+      pathEl.style.mixBlendMode = isHighlighterBrush ? 'multiply' : 'normal';
+    };
+
+    applyLivePath(points);
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const nextPt = getRelativeClientPoint(ev.clientX, ev.clientY);
+      if (ev.shiftKey) {
+        const dx = nextPt.x - startPt.x;
+        const dy = nextPt.y - startPt.y;
+        const snapped: PdfPoint =
+          Math.abs(dy) <= Math.abs(dx) * 0.12
+            ? { x: nextPt.x, y: startPt.y }
+            : Math.abs(dx) <= Math.abs(dy) * 0.12
+              ? { x: startPt.x, y: nextPt.y }
+              : nextPt;
+        points.length = 0;
+        points.push(startPt, snapped);
+        applyLivePath(points);
+        return;
+      }
+
+      const last = points[points.length - 1];
+      if (!last || Math.hypot(nextPt.x - last.x, nextPt.y - last.y) >= 1.5) {
+        points.push(nextPt);
+        applyLivePath(points);
+      }
+    };
+
+    const finishStroke = (shouldCommit: boolean) => {
+      cleanupAnnotationListenersRef.current?.();
+      cleanupAnnotationListenersRef.current = null;
+      if (liveStrokePathRef.current) {
+        liveStrokePathRef.current.removeAttribute('d');
+      }
+      if (!shouldCommit || points.length === 0) return;
+
+      const pdfPoints = points.map((p) => viewportPointToPdf(currentViewport, p.x, p.y));
+      const newAnn: InkAnnotation = {
+        id: createAnnotationId(),
+        kind: 'ink',
+        tool: isHighlighterBrush ? 'highlighter' : 'marker',
+        color: strokeColor,
+        opacity: strokeOpacity,
+        strokeWidth: strokeWidthPdf,
+        points: pdfPoints,
+      };
+      onAddAnnotation?.(pageNumber, newAnn);
+    };
+
+    const onPointerUp = (ev: PointerEvent) => {
+      if (ev.button !== 0) return;
+      finishStroke(true);
+    };
+    const onBlur = () => finishStroke(false);
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('blur', onBlur);
+    cleanupAnnotationListenersRef.current = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  };
+
+  const beginEraserDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || e.altKey || !currentViewport || activeTool !== 'eraser') return;
+    e.preventDefault();
+    e.stopPropagation();
+    cleanupAnnotationListenersRef.current?.();
+
+    const hitBatch = new Set<string>();
+    const hitTolerancePdf = 9 / Math.max(0.25, scale);
+
+    const eraseAt = (clientX: number, clientY: number) => {
+      const pt = getRelativeClientPoint(clientX, clientY);
+      const pdfPt = viewportPointToPdf(currentViewport, pt.x, pt.y);
+      const newlyHit: string[] = [];
+      for (const ann of pageAnnotations) {
+        if (hitBatch.has(ann.id)) continue;
+        if (hitTestAnnotation(ann, pdfPt, hitTolerancePdf)) {
+          hitBatch.add(ann.id);
+          newlyHit.push(ann.id);
+        }
+      }
+      if (newlyHit.length > 0) {
+        setPendingErasedIds(new Set(hitBatch));
+      }
+    };
+
+    eraseAt(e.clientX, e.clientY);
+
+    const onPointerMove = (ev: PointerEvent) => {
+      eraseAt(ev.clientX, ev.clientY);
+    };
+
+    const finishErase = (commit: boolean) => {
+      cleanupAnnotationListenersRef.current?.();
+      cleanupAnnotationListenersRef.current = null;
+      const idsToRemove = Array.from(hitBatch);
+      setPendingErasedIds(new Set());
+      if (commit && idsToRemove.length > 0) {
+        onRemoveAnnotations?.(pageNumber, idsToRemove);
+      }
+    };
+
+    const onPointerUp = (ev: PointerEvent) => {
+      if (ev.button !== 0) return;
+      finishErase(true);
+    };
+    const onBlur = () => finishErase(false);
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('blur', onBlur);
+    cleanupAnnotationListenersRef.current = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('blur', onBlur);
     };
   };
 
@@ -914,7 +1239,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   };
 
   const handlePageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || e.altKey || ocrMode) return;
+    if (e.button !== 0 || e.altKey || ocrMode || activeTool !== 'none') return;
     beginMarqueeDrag(e.clientX, e.clientY, false);
   };
 
@@ -927,12 +1252,25 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       }
     : null;
 
-  const allowNativeTextSelect = altHeld && !normalizedMarquee;
+  const isTextHighlightTool =
+    activeTool === 'highlighter' && highlighterMode === 'text' && !altHeld && !ocrMode;
+  const isFreehandDrawTool =
+    ((activeTool === 'highlighter' && highlighterMode === 'brush') || activeTool === 'marker') &&
+    !altHeld &&
+    !ocrMode;
+  const isEraserTool = activeTool === 'eraser' && !altHeld && !ocrMode;
+
+  const allowNativeTextSelect = (altHeld || isTextHighlightTool) && !normalizedMarquee;
   const ocrMatches = pageMatches.filter((m) => m.ocrBoxes && m.ocrBoxes.length > 0);
   const allLinks = useMemo(
     () => [...annotationLinks, ...plainTextLinks],
     [annotationLinks, plainTextLinks]
   );
+
+  const visibleAnnotations = useMemo(() => {
+    if (pendingErasedIds.size === 0) return pageAnnotations;
+    return pageAnnotations.filter((ann) => !pendingErasedIds.has(ann.id));
+  }, [pageAnnotations, pendingErasedIds]);
 
   const handleLinkClick = (
     e: React.MouseEvent<HTMLAnchorElement>,
@@ -972,15 +1310,81 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
           transition: 'opacity 90ms ease',
         }}
       />
+      {(visibleAnnotations.length > 0 || isFreehandDrawTool) && currentViewport && (
+        <svg
+          className="pdf-annotation-layer"
+          width={dimensions.width}
+          height={dimensions.height}
+          viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
+          aria-hidden="true"
+        >
+          {visibleAnnotations.map((ann) => {
+            if (ann.kind === 'highlight') {
+              return (
+                <g
+                  key={ann.id}
+                  style={{ mixBlendMode: 'multiply' }}
+                  opacity={ann.opacity}
+                >
+                  {ann.rects.map((r, idx) => {
+                    const p1 = pdfPointToViewport(currentViewport, { x: r.x1, y: r.y1 });
+                    const p2 = pdfPointToViewport(currentViewport, { x: r.x2, y: r.y2 });
+                    const x = Math.min(p1.x, p2.x);
+                    const y = Math.min(p1.y, p2.y);
+                    const w = Math.max(1, Math.abs(p2.x - p1.x));
+                    const h = Math.max(1, Math.abs(p2.y - p1.y));
+                    return (
+                      <rect
+                        key={idx}
+                        x={x}
+                        y={y}
+                        width={w}
+                        height={h}
+                        rx={2}
+                        fill={ann.color}
+                      />
+                    );
+                  })}
+                </g>
+              );
+            }
+
+            const vpPoints = ann.points.map((pt) => pdfPointToViewport(currentViewport, pt));
+            const d = buildSmoothSvgPath(vpPoints);
+            if (!d) return null;
+            return (
+              <path
+                key={ann.id}
+                d={d}
+                fill="none"
+                stroke={ann.color}
+                strokeOpacity={ann.opacity}
+                strokeWidth={Math.max(1, ann.strokeWidth * scale)}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                style={{
+                  mixBlendMode: ann.tool === 'highlighter' ? 'multiply' : 'normal',
+                }}
+              />
+            );
+          })}
+          <path
+            ref={liveStrokePathRef}
+            fill="none"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      )}
       <div
         ref={textLayerRef}
-        className="textLayer"
+        className={`textLayer ${isTextHighlightTool ? 'text-highlight-cursor' : ''}`}
         style={{ pointerEvents: allowNativeTextSelect ? 'auto' : 'none' }}
       />
       {allLinks.length > 0 && (
         <div
           className={`pdf-link-layer ${
-            ocrMode || altHeld || normalizedMarquee ? 'is-disabled' : ''
+            ocrMode || altHeld || normalizedMarquee || activeTool !== 'none' ? 'is-disabled' : ''
           }`}
         >
           {allLinks.map((link) => {
@@ -1033,6 +1437,57 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
             });
           })}
         </div>
+      )}
+      {selectionPill && activeTool === 'none' && (
+        <div
+          className="selection-highlight-pill"
+          style={{ left: selectionPill.x, top: selectionPill.y }}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+        >
+          <button
+            type="button"
+            className="selection-pill-btn"
+            onClick={() => commitTextSelectionHighlight(true)}
+            title="Highlight selected text"
+          >
+            <span
+              className="selection-pill-dot"
+              style={{ background: highlighterColor }}
+            />
+            <Highlighter size={13} />
+            <span>Highlight</span>
+          </button>
+          <button
+            type="button"
+            className="selection-pill-btn"
+            onClick={() => {
+              const txt = window.getSelection()?.toString();
+              if (txt) {
+                window.electronAPI?.writeClipboardText?.(txt).catch(() => {});
+              }
+              window.getSelection()?.removeAllRanges();
+              setSelectionPill(null);
+            }}
+            title="Copy selected text"
+          >
+            <Copy size={12} />
+          </button>
+        </div>
+      )}
+      {(isFreehandDrawTool || isEraserTool) && (
+        <div
+          className={`annotation-interaction-overlay ${
+            isEraserTool
+              ? 'cursor-eraser'
+              : activeTool === 'highlighter'
+                ? 'cursor-highlighter'
+                : 'cursor-marker'
+          }`}
+          onPointerDown={isEraserTool ? beginEraserDrag : beginInkStroke}
+        />
       )}
       {((ocrMode && !altHeld) || normalizedMarquee) && (
         <div

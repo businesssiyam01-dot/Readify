@@ -1,6 +1,58 @@
 export type FitMode = 'width' | 'page' | 'custom';
 export type ViewMode = 'continuous' | 'single';
 export type OcrModeEngine = 'ai' | 'offline';
+export type AnnotationTool = 'none' | 'highlighter' | 'marker' | 'eraser';
+export type HighlighterMode = 'brush' | 'text';
+
+export interface PdfPoint {
+  x: number;
+  y: number;
+}
+
+export interface PdfRectCoords {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface InkAnnotation {
+  id: string;
+  kind: 'ink';
+  tool: 'highlighter' | 'marker';
+  color: string;
+  opacity: number;
+  strokeWidth: number;
+  points: PdfPoint[];
+}
+
+export interface HighlightAnnotation {
+  id: string;
+  kind: 'highlight';
+  tool: 'highlighter';
+  color: string;
+  opacity: number;
+  rects: PdfRectCoords[];
+}
+
+export type PageAnnotation = InkAnnotation | HighlightAnnotation;
+
+export interface SavePdfPayload {
+  sourcePath?: string;
+  sourceBytes?: Uint8Array;
+  defaultFileName?: string;
+  pageAnnotations: Record<number, PageAnnotation[]>;
+  hydratedPages: number[];
+}
+
+export interface SavePdfResult {
+  ok: boolean;
+  canceled?: boolean;
+  path?: string;
+  name?: string;
+  size?: number;
+  error?: string;
+}
 
 export interface WorkspacePdfItem {
   name: string;
@@ -92,6 +144,8 @@ export interface ElectronAPI {
   saveOcrConfig: (config: OcrConfig) => Promise<OcrConfig>;
   writeClipboardText?: (text: string) => Promise<boolean>;
   openExternalUrl?: (url: string) => Promise<boolean>;
+  savePdf?: (payload: SavePdfPayload) => Promise<SavePdfResult>;
+  savePdfAs?: (payload: SavePdfPayload) => Promise<SavePdfResult>;
   windowControl: (action: 'minimize' | 'maximize' | 'close') => Promise<void>;
   getWindowState: () => Promise<WindowState>;
   setHasDocument?: (hasDoc: boolean) => void;

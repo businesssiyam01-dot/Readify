@@ -16,10 +16,19 @@ import {
   saveReadingState,
   type PdfReadingState,
 } from './utils/readingState';
+import {
+  HIGHLIGHTER_COLORS,
+  HIGHLIGHTER_WIDTHS,
+  MARKER_COLORS,
+  MARKER_WIDTHS,
+} from './utils/annotations';
 import type {
+  AnnotationTool,
   FitMode,
+  HighlighterMode,
   LoadedPdfFile,
   OcrPayload,
+  PageAnnotation,
   SearchMatch,
   ViewMode,
   WorkspacePdfItem,
@@ -27,7 +36,7 @@ import type {
 
 const RECENT_STORAGE_KEY = 'lumina_recent_pdfs_v1';
 const EMPTY_MATCHES: SearchMatch[] = [];
-const AUTO_MIXED_OCR_MAX_PAGES = 15;
+const EMPTY_ANNOTATIONS: PageAnnotation[] = [];
 
 let initialPdfPromise: Promise<LoadedPdfFile | null> | null = null;
 function consumeInitialPdfOnce(): Promise<LoadedPdfFile | null> {
@@ -90,13 +99,15 @@ export default function App() {
     total: number;
   } | null>(null);
   const [usedOcrSearch, setUsedOcrSearch] = useState(false);
-  const [canRunOcrSearch, setCanRunOcrSearch] = useState(false);
+  const [ocrSearchEnabled, setOcrSearchEnabled] = useState(false);
+  const ocrSearchEnabledRef = useRef(false);
+  ocrSearchEnabledRef.current = ocrSearchEnabled;
   const [ocrSearchError, setOcrSearchError] = useState<string | null>(null);
   const [searchFocusTrigger, setSearchFocusTrigger] = useState(0);
   const activeMatchRef = useRef<SearchMatch | null>(null);
   const ocrSearchRunRef = useRef(0);
-  const pendingImagePagesRef = useRef<number[]>([]);
   const pendingTextMatchesRef = useRef<SearchMatch[]>([]);
+  const textSearchDoneRef = useRef(true);
   const [fileNotice, setFileNotice] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -136,6 +147,34 @@ export default function App() {
 
   const [ocrSettingsOpen, setOcrSettingsOpen] = useState(false);
 
+  const [activeTool, setActiveTool] = useState<AnnotationTool>('none');
+  const [highlighterMode, setHighlighterMode] = useState<HighlighterMode>('brush');
+  const [highlighterColor, setHighlighterColor] = useState<string>(HIGHLIGHTER_COLORS[0].hex);
+  const [highlighterWidth, setHighlighterWidth] = useState<number>(HIGHLIGHTER_WIDTHS[1].value);
+  const [markerColor, setMarkerColor] = useState<string>(MARKER_COLORS[0].hex);
+  const [markerWidth, setMarkerWidth] = useState<number>(MARKER_WIDTHS[1].value);
+  const [annotState, setAnnotState] = useState<{
+    byPage: Record<number, PageAnnotation[]>;
+    undo: Array<{ pageNumber: number; prev: PageAnnotation[]; next: PageAnnotation[] }>;
+    redo: Array<{ pageNumber: number; prev: PageAnnotation[]; next: PageAnnotation[] }>;
+  }>({ byPage: {}, undo: [], redo: [] });
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [savedFileOverride, setSavedFileOverride] = useState<{
+    name: string;
+    path: string;
+    size: number;
+  } | null>(null);
+  const [saveToast, setSaveToast] = useState<{
+    status: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const saveToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hydratedPagesRef = useRef<{ doc: unknown; pages: Set<number> }>({
+    doc: null,
+    pages: new Set(),
+  });
+
   const viewportRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const visibilityMap = useRef<Map<number, number>>(new Map());
@@ -171,6 +210,35 @@ export default function App() {
     searchWithOcr,
   } = usePdfDocument(requestedFile, (file) => beforeActivateRef.current(file));
 
+  const effectiveFile = useMemo(() => {
+    if (!loadedFile) return null;
+    if (!savedFileOverride) return loadedFile;
+    return {
+      ...loadedFile,
+      name: savedFileOverride.name,
+      path: savedFileOverride.path,
+      size: savedFileOverride.size,
+    };
+  }, [loadedFile, savedFileOverride]);
+
+  const mainOcConfigPromise = useMemo(() => {
+    if (!pdfDoc) return undefined;
+    return pdfDoc
+      .getOptionalContentConfig()
+      .then((config) => {
+        const groups = config.getGroups();
+        if (groups) {
+          for (const [id, group] of Object.entries(groups)) {
+            if ((group as { name?: string } | null)?.name === 'ReadifyAnnotations') {
+              config.setVisibility(id, false);
+            }
+          }
+        }
+        return config;
+      })
+      .catch(() => undefined);
+  }, [pdfDoc]);
+
   const cancelActiveOcr = useCallback(() => {
     ocrCaptureSeqRef.current += 1;
     if (ocrToastTimerRef.current) clearTimeout(ocrToastTimerRef.current);
@@ -190,6 +258,7 @@ export default function App() {
   const goHomeFromError = useCallback(() => {
     cancelActiveOcr();
     setOcrMode(false);
+    setActiveTool('none');
     setOcrModal((prev) => ({ ...prev, open: false }));
     pendingRestoreRef.current = null;
     setIsRestoringScroll(false);
@@ -197,9 +266,9 @@ export default function App() {
   }, [cancelActiveOcr]);
 
   useEffect(() => {
-    document.title = loadedFile?.name ? `${loadedFile.name} — Readify` : 'Readify';
-    window.electronAPI?.setHasDocument?.(Boolean(loadedFile || passwordPrompt));
-  }, [loadedFile, passwordPrompt]);
+    document.title = effectiveFile?.name ? `${effectiveFile.name} — Readify` : 'Readify';
+    window.electronAPI?.setHasDocument?.(Boolean(effectiveFile || passwordPrompt));
+  }, [effectiveFile, passwordPrompt]);
 
   useEffect(() => {
     if (!pdfDoc) return;
@@ -303,7 +372,7 @@ export default function App() {
   }, [pdfDoc, revealToolbar]);
 
   const latestStateRef = useRef({
-    loadedFile,
+    loadedFile: effectiveFile,
     pdfDoc,
     currentPage,
     scale,
@@ -312,7 +381,7 @@ export default function App() {
     rotation,
   });
   latestStateRef.current = {
-    loadedFile,
+    loadedFile: effectiveFile,
     pdfDoc,
     currentPage,
     scale,
@@ -373,12 +442,18 @@ export default function App() {
     flushReadingState();
     cancelActiveOcr();
     setOcrMode(false);
+    setActiveTool('none');
     setOcrModal((prev) => ({ ...prev, open: false }));
+    setSavedFileOverride(null);
+    setAnnotState({ byPage: {}, undo: [], redo: [] });
+    setHasUnsavedChanges(false);
+    hydratedPagesRef.current = { doc: null, pages: new Set() };
     const saved = getReadingState(file);
 
     visibilityMap.current.clear();
     setSearchQuery('');
     setSearchMatches([]);
+    setOcrSearchEnabled(false);
 
     if (saved) {
       pendingRestoreRef.current = saved;
@@ -859,14 +934,14 @@ export default function App() {
 
   const closeSearch = useCallback(() => {
     ocrSearchRunRef.current += 1;
-    pendingImagePagesRef.current = [];
     pendingTextMatchesRef.current = [];
+    textSearchDoneRef.current = true;
     setSearchOpen(false);
     setSearchQuery('');
     setIsSearching(false);
     setOcrSearchProgress(null);
     setUsedOcrSearch(false);
-    setCanRunOcrSearch(false);
+    setOcrSearchEnabled(false);
     setOcrSearchError(null);
   }, []);
 
@@ -913,13 +988,11 @@ export default function App() {
       if (!pdfDoc || !queryStr.trim()) return;
       if (!window.electronAPI?.recognizeSearchPage) {
         setUsedOcrSearch(false);
-        setCanRunOcrSearch(false);
         setOcrSearchError('Restart app for OCR');
         return;
       }
       const scanTotal = pagesToScan.length > 0 ? pagesToScan.length : pdfDoc.numPages;
       setUsedOcrSearch(true);
-      setCanRunOcrSearch(false);
       setOcrSearchError(null);
       setIsSearching(true);
       setOcrSearchProgress({ scanned: 0, total: scanTotal });
@@ -991,44 +1064,63 @@ export default function App() {
         searchQuery,
         runId,
         latestStateRef.current.currentPage,
-        pendingImagePagesRef.current,
+        [],
         pendingTextMatchesRef.current
       );
     }
   }, [pdfDoc, rotation, ocrSearchProgress, searchQuery, executeOcrSearch]);
 
-  const handleManualOcrSearch = useCallback(() => {
-    if (!pdfDoc || !searchQuery.trim()) return;
-    const runId = ++ocrSearchRunRef.current;
-    executeOcrSearch(
-      searchQuery,
-      runId,
-      latestStateRef.current.currentPage,
-      pendingImagePagesRef.current,
-      pendingTextMatchesRef.current
-    );
-  }, [pdfDoc, searchQuery, executeOcrSearch]);
+  const handleToggleOcrSearch = useCallback(() => {
+    if (!pdfDoc) return;
+    if (ocrSearchEnabledRef.current) {
+      ocrSearchEnabledRef.current = false;
+      setOcrSearchEnabled(false);
+      setOcrSearchProgress(null);
+      setUsedOcrSearch(false);
+      setOcrSearchError(null);
+      if (textSearchDoneRef.current) {
+        ocrSearchRunRef.current += 1;
+        setIsSearching(false);
+        const textOnly = pendingTextMatchesRef.current;
+        const initialJumpedRef = { current: true };
+        applySearchProgress(textOnly, latestStateRef.current.currentPage, initialJumpedRef);
+      }
+      return;
+    }
+
+    ocrSearchEnabledRef.current = true;
+    setOcrSearchEnabled(true);
+    if (searchQuery.trim() && textSearchDoneRef.current) {
+      const runId = ++ocrSearchRunRef.current;
+      executeOcrSearch(
+        searchQuery,
+        runId,
+        latestStateRef.current.currentPage,
+        [],
+        pendingTextMatchesRef.current
+      );
+    }
+  }, [pdfDoc, searchQuery, executeOcrSearch, applySearchProgress]);
 
   useEffect(() => {
     let active = true;
     const runId = ++ocrSearchRunRef.current;
-    pendingImagePagesRef.current = [];
     pendingTextMatchesRef.current = [];
     if (!searchQuery.trim() || !pdfDoc) {
+      textSearchDoneRef.current = true;
       setSearchMatches([]);
       setActiveMatchIdx(0);
       setIsSearching(false);
       setOcrSearchProgress(null);
       setUsedOcrSearch(false);
-      setCanRunOcrSearch(false);
       setOcrSearchError(null);
       return;
     }
 
+    textSearchDoneRef.current = false;
     setIsSearching(true);
     setOcrSearchProgress(null);
     setUsedOcrSearch(false);
-    setCanRunOcrSearch(false);
     setOcrSearchError(null);
     const startPage = latestStateRef.current.currentPage;
     const initialJumpedRef = { current: false };
@@ -1047,30 +1139,16 @@ export default function App() {
 
         if (!active || ocrSearchRunRef.current !== runId) return;
 
-        pendingImagePagesRef.current = result.imagePages;
+        textSearchDoneRef.current = true;
         pendingTextMatchesRef.current = result.matches;
 
-        if (!result.hasExtractableText) {
-          await executeOcrSearch(searchQuery, runId, startPage, [], []);
-          return;
-        }
-
-        if (result.imagePages.length > 0 && result.imagePages.length <= AUTO_MIXED_OCR_MAX_PAGES) {
-          await executeOcrSearch(
-            searchQuery,
-            runId,
-            startPage,
-            result.imagePages,
-            result.matches
-          );
-          return;
-        }
-
-        if (result.imagePages.length > AUTO_MIXED_OCR_MAX_PAGES) {
-          setCanRunOcrSearch(true);
+        // Only run OCR search when the user explicitly enabled it
+        if (ocrSearchEnabledRef.current) {
+          await executeOcrSearch(searchQuery, runId, startPage, [], result.matches);
         }
       } finally {
         if (active && ocrSearchRunRef.current === runId) {
+          textSearchDoneRef.current = true;
           setOcrSearchProgress(null);
           setIsSearching(false);
         }
@@ -1087,8 +1165,193 @@ export default function App() {
   useEffect(() => {
     return () => {
       if (ocrToastTimerRef.current) clearTimeout(ocrToastTimerRef.current);
+      if (saveToastTimerRef.current) clearTimeout(saveToastTimerRef.current);
     };
   }, []);
+
+  const showSaveToast = useCallback((status: 'success' | 'error', message: string, durationMs = 3000) => {
+    if (saveToastTimerRef.current) clearTimeout(saveToastTimerRef.current);
+    setSaveToast({ status, message });
+    saveToastTimerRef.current = setTimeout(() => {
+      setSaveToast(null);
+    }, durationMs);
+  }, []);
+
+  const handleSelectTool = useCallback((tool: AnnotationTool) => {
+    setActiveTool(tool);
+    if (tool !== 'none') {
+      setOcrMode(false);
+    }
+  }, []);
+
+  const handleHydratePageAnnotations = useCallback(
+    (pageNumber: number, savedAnnotations: PageAnnotation[]) => {
+      if (!pdfDoc) return;
+      if (hydratedPagesRef.current.doc !== pdfDoc) {
+        hydratedPagesRef.current = { doc: pdfDoc, pages: new Set() };
+      }
+      if (hydratedPagesRef.current.pages.has(pageNumber)) return;
+      hydratedPagesRef.current.pages.add(pageNumber);
+      if (savedAnnotations.length === 0) return;
+
+      setAnnotState((prev) => {
+        const existing = prev.byPage[pageNumber] ?? [];
+        const existingIds = new Set(existing.map((a) => a.id));
+        const toPrepend = savedAnnotations.filter((a) => !existingIds.has(a.id));
+        if (toPrepend.length === 0) return prev;
+        return {
+          ...prev,
+          byPage: {
+            ...prev.byPage,
+            [pageNumber]: [...toPrepend, ...existing],
+          },
+        };
+      });
+    },
+    [pdfDoc]
+  );
+
+  const handleAddAnnotation = useCallback((pageNumber: number, annotation: PageAnnotation) => {
+    setAnnotState((prev) => {
+      const oldList = prev.byPage[pageNumber] ?? [];
+      const newList = [...oldList, annotation];
+      return {
+        byPage: { ...prev.byPage, [pageNumber]: newList },
+        undo: [...prev.undo.slice(-99), { pageNumber, prev: oldList, next: newList }],
+        redo: [],
+      };
+    });
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleRemoveAnnotations = useCallback((pageNumber: number, annotationIds: string[]) => {
+    if (annotationIds.length === 0) return;
+    const idSet = new Set(annotationIds);
+    setAnnotState((prev) => {
+      const oldList = prev.byPage[pageNumber] ?? [];
+      const newList = oldList.filter((a) => !idSet.has(a.id));
+      if (newList.length === oldList.length) return prev;
+      return {
+        byPage: { ...prev.byPage, [pageNumber]: newList },
+        undo: [...prev.undo.slice(-99), { pageNumber, prev: oldList, next: newList }],
+        redo: [],
+      };
+    });
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleClearPageAnnotations = useCallback(() => {
+    const pageNum = latestStateRef.current.currentPage;
+    setAnnotState((prev) => {
+      const oldList = prev.byPage[pageNum] ?? [];
+      if (oldList.length === 0) return prev;
+      return {
+        byPage: { ...prev.byPage, [pageNum]: [] },
+        undo: [...prev.undo.slice(-99), { pageNumber: pageNum, prev: oldList, next: [] }],
+        redo: [],
+      };
+    });
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    let changed = false;
+    setAnnotState((prev) => {
+      if (prev.undo.length === 0) return prev;
+      const entry = prev.undo[prev.undo.length - 1];
+      changed = true;
+      return {
+        byPage: { ...prev.byPage, [entry.pageNumber]: entry.prev },
+        undo: prev.undo.slice(0, -1),
+        redo: [...prev.redo, entry],
+      };
+    });
+    if (changed) setHasUnsavedChanges(true);
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    let changed = false;
+    setAnnotState((prev) => {
+      if (prev.redo.length === 0) return prev;
+      const entry = prev.redo[prev.redo.length - 1];
+      changed = true;
+      return {
+        byPage: { ...prev.byPage, [entry.pageNumber]: entry.next },
+        undo: [...prev.undo, entry],
+        redo: prev.redo.slice(0, -1),
+      };
+    });
+    if (changed) setHasUnsavedChanges(true);
+  }, []);
+
+  const annotStateRef = useRef(annotState);
+  annotStateRef.current = annotState;
+
+  const handleSavePdf = useCallback(
+    async (saveAs: boolean) => {
+      const file = effectiveFile;
+      if (!pdfDoc || !file || isSaving) return;
+      const api = saveAs ? window.electronAPI?.savePdfAs : window.electronAPI?.savePdf;
+      if (!api) {
+        showSaveToast('error', 'Save API unavailable — restart Readify.');
+        return;
+      }
+
+      setIsSaving(true);
+      try {
+        const payload = {
+          sourcePath: file.path || undefined,
+          sourceBytes: !file.path && file.data ? file.data : undefined,
+          defaultFileName: file.name || 'document.pdf',
+          pageAnnotations: annotStateRef.current.byPage,
+          hydratedPages:
+            hydratedPagesRef.current.doc === pdfDoc
+              ? Array.from(hydratedPagesRef.current.pages)
+              : [],
+        };
+
+        const res = await api(payload);
+        if (res?.canceled) return;
+        if (!res?.ok) {
+          showSaveToast('error', res?.error || 'Could not save PDF.', 4500);
+          return;
+        }
+
+        setHasUnsavedChanges(false);
+        showSaveToast('success', `Saved to ${res.name || file.name}`);
+
+        if (res.path && res.name && typeof res.size === 'number') {
+          const updatedMeta = { name: res.name, path: res.path, size: res.size };
+          setSavedFileOverride(updatedMeta);
+          recordRecent({ ...file, ...updatedMeta });
+
+          // If PDF was streamed via byte-ranges (>8MB), reload from saved file so range offsets stay valid
+          if (!loadedFile?.data) {
+            flushReadingState();
+            await handleOpenPath(res.path);
+          }
+        }
+      } catch (err) {
+        showSaveToast(
+          'error',
+          err instanceof Error ? err.message : 'Failed to save PDF.',
+          4500
+        );
+      } finally {
+        setIsSaving(false);
+      }
+    },
+    [
+      effectiveFile,
+      pdfDoc,
+      isSaving,
+      loadedFile,
+      recordRecent,
+      flushReadingState,
+      handleOpenPath,
+      showSaveToast,
+    ]
+  );
 
   useEffect(() => {
     let altSoloPress = false;
@@ -1105,10 +1368,48 @@ export default function App() {
         altSoloPress = false;
       }
 
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
+      const target = e.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+      );
+
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 's') {
+        if (pdfDoc && !passwordPrompt) {
+          e.preventDefault();
+          handleSavePdf(true);
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        if (pdfDoc && !passwordPrompt) {
+          e.preventDefault();
+          handleSavePdf(false);
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'z') {
+        if (pdfDoc && !isEditable && !passwordPrompt && !ocrSettingsOpen && !ocrModal.open) {
+          e.preventDefault();
+          handleRedo();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        if (pdfDoc && !isEditable && !passwordPrompt && !ocrSettingsOpen && !ocrModal.open) {
+          e.preventDefault();
+          handleUndo();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        if (pdfDoc && !isEditable && !passwordPrompt && !ocrSettingsOpen && !ocrModal.open) {
+          e.preventDefault();
+          handleRedo();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
         if (pdfDoc) {
           e.preventDefault();
-          setOcrMode((v) => !v);
+          setOcrMode((v) => {
+            const next = !v;
+            if (next) setActiveTool('none');
+            return next;
+          });
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
         e.preventDefault();
@@ -1148,6 +1449,8 @@ export default function App() {
           setOcrModal((prev) => ({ ...prev, open: false }));
         } else if (activeOcrRequestIdRef.current !== null) {
           cancelActiveOcr();
+        } else if (activeTool !== 'none') {
+          setActiveTool('none');
         } else if (ocrMode) {
           setOcrMode(false);
         } else if (searchOpen) {
@@ -1163,14 +1466,6 @@ export default function App() {
         !ocrSettingsOpen &&
         !ocrModal.open
       ) {
-        const target = e.target as HTMLElement | null;
-        const isEditable = Boolean(
-          target &&
-            (target.tagName === 'INPUT' ||
-              target.tagName === 'TEXTAREA' ||
-              target.tagName === 'SELECT' ||
-              target.isContentEditable)
-        );
         if (!isEditable) {
           if (e.key === 'ArrowRight' || e.key === 'PageDown') {
             e.preventDefault();
@@ -1189,7 +1484,11 @@ export default function App() {
           altSoloPress = false;
           if (pdfDoc && !ocrModal.open && !ocrSettingsOpen && !passwordPrompt) {
             e.preventDefault();
-            setOcrMode((v) => !v);
+            setOcrMode((v) => {
+              const next = !v;
+              if (next) setActiveTool('none');
+              return next;
+            });
           }
         }
       }
@@ -1214,9 +1513,13 @@ export default function App() {
     };
   }, [
     handleOpenDialog,
+    handleSavePdf,
+    handleUndo,
+    handleRedo,
     pdfDoc,
     passwordPrompt,
     cancelPasswordPrompt,
+    activeTool,
     ocrMode,
     ocrModal.open,
     ocrSettingsOpen,
@@ -1473,8 +1776,12 @@ export default function App() {
       }}
     >
       <TitleBar
-        fileName={loadedFile?.name ?? null}
+        fileName={effectiveFile?.name ?? null}
         hasDocument={Boolean(pdfDoc)}
+        hasUnsavedChanges={hasUnsavedChanges}
+        isSaving={isSaving}
+        onSave={() => handleSavePdf(false)}
+        onSaveAs={() => handleSavePdf(true)}
         onToggleSearch={() => {
           if (searchOpen) {
             closeSearch();
@@ -1492,14 +1799,14 @@ export default function App() {
           matchCount={searchMatches.length}
           activeIndex={activeMatchIdx}
           isSearching={isSearching}
+          ocrSearchEnabled={ocrSearchEnabled}
           ocrProgress={ocrSearchProgress}
           usedOcrSearch={usedOcrSearch}
-          canRunOcrSearch={canRunOcrSearch}
           ocrError={ocrSearchError}
           focusTrigger={searchFocusTrigger}
           onPrev={() => stepSearchMatch(-1)}
           onNext={() => stepSearchMatch(1)}
-          onRunOcrSearch={handleManualOcrSearch}
+          onToggleOcrSearch={handleToggleOcrSearch}
           onClose={closeSearch}
         />
       )}
@@ -1574,6 +1881,17 @@ export default function App() {
                     }
                     ocrMode={ocrMode}
                     altHeld={altHeld}
+                    optionalContentConfigPromise={mainOcConfigPromise}
+                    pageAnnotations={annotState.byPage[pageNum] ?? EMPTY_ANNOTATIONS}
+                    activeTool={activeTool}
+                    highlighterMode={highlighterMode}
+                    highlighterColor={highlighterColor}
+                    highlighterWidth={highlighterWidth}
+                    markerColor={markerColor}
+                    markerWidth={markerWidth}
+                    onHydratePageAnnotations={handleHydratePageAnnotations}
+                    onAddAnnotation={handleAddAnnotation}
+                    onRemoveAnnotations={handleRemoveAnnotations}
                     onActivateOcrMode={handleActivateOcrMode}
                     onCancelOcrMode={handleCancelOcrMode}
                     onOcrCapture={handleOcrCapture}
@@ -1600,6 +1918,24 @@ export default function App() {
           ocrMode={ocrMode}
           sidebarOpen={sidebarOpen}
           visible={toolbarVisible}
+          activeTool={activeTool}
+          highlighterMode={highlighterMode}
+          highlighterColor={highlighterColor}
+          highlighterWidth={highlighterWidth}
+          markerColor={markerColor}
+          markerWidth={markerWidth}
+          canUndo={annotState.undo.length > 0}
+          canRedo={annotState.redo.length > 0}
+          hasPageAnnotations={(annotState.byPage[currentPage]?.length ?? 0) > 0}
+          onSelectTool={handleSelectTool}
+          onChangeHighlighterMode={setHighlighterMode}
+          onChangeHighlighterColor={setHighlighterColor}
+          onChangeHighlighterWidth={setHighlighterWidth}
+          onChangeMarkerColor={setMarkerColor}
+          onChangeMarkerWidth={setMarkerWidth}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onClearPageAnnotations={handleClearPageAnnotations}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           onJumpPage={jumpToPage}
           onZoomIn={() => stepZoom(0.15)}
@@ -1616,7 +1952,13 @@ export default function App() {
           onToggleViewMode={() =>
             setViewMode((m) => (m === 'continuous' ? 'single' : 'continuous'))
           }
-          onToggleOcrMode={() => setOcrMode((v) => !v)}
+          onToggleOcrMode={() =>
+            setOcrMode((v) => {
+              const next = !v;
+              if (next) setActiveTool('none');
+              return next;
+            })
+          }
           onOpenOcrSettings={() => setOcrSettingsOpen(true)}
           onMenuOpenChange={handleToolbarMenuOpenChange}
           onHoverChange={(hovered) => {
@@ -1636,6 +1978,31 @@ export default function App() {
             }
           }}
         />
+      )}
+
+      {saveToast && !ocrToast?.visible && pdfDoc && (
+        <div
+          className={`ocr-toast ${saveToast.status === 'error' ? 'ocr-toast--error' : 'ocr-toast--copied'}`}
+          role="status"
+        >
+          {saveToast.status === 'success' ? (
+            <Check size={14} style={{ color: '#4ade80' }} />
+          ) : (
+            <AlertCircle size={14} style={{ color: '#fca5a5' }} />
+          )}
+          <span>{saveToast.message}</span>
+          <button
+            className="glass-btn icon-only"
+            style={{ width: 22, height: 22 }}
+            onClick={() => {
+              if (saveToastTimerRef.current) clearTimeout(saveToastTimerRef.current);
+              setSaveToast(null);
+            }}
+            title="Dismiss"
+          >
+            <X size={12} />
+          </button>
+        </div>
       )}
 
       {ocrToast?.visible && pdfDoc && (

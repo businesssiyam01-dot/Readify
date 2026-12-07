@@ -65,9 +65,11 @@ function normalizeRect(
 
 export async function extractPdfAnnotationLinks(
   page: pdfjsLib.PDFPageProxy,
-  rotation: number
+  rotation: number,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  preloadedAnnotations?: any[]
 ): Promise<PdfLinkTarget[]> {
-  const annotations = await page.getAnnotations({ intent: 'display' });
+  const annotations = preloadedAnnotations ?? (await page.getAnnotations({ intent: 'display' }));
   if (!Array.isArray(annotations) || annotations.length === 0) return [];
 
   const unitViewport = page.getViewport({ scale: 1, rotation });

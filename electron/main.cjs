@@ -10,6 +10,7 @@ const {
   cancelOcrRequest,
   terminateOcrWorker,
 } = require('./ocrService.cjs');
+const { saveAnnotatedPdf } = require('./pdfSaveService.cjs');
 
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
 
@@ -652,6 +653,53 @@ app.whenReady().then(() => {
   ipcMain.handle('shell:open-external', async (_event, url) => {
     return openExternalSafely(url);
   });
+
+  const handleSavePdfRequest = async (event, payload, forceSaveAs) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) {
+      return { ok: false, error: 'Window is no longer available.' };
+    }
+
+    const sourcePath = payload && typeof payload.sourcePath === 'string' ? payload.sourcePath.trim() : '';
+    let targetPath = !forceSaveAs && sourcePath ? path.resolve(sourcePath) : '';
+
+    if (!targetPath) {
+      const fallbackName =
+        (payload && typeof payload.defaultFileName === 'string' && payload.defaultFileName.trim()) ||
+        (sourcePath ? path.basename(sourcePath) : 'document.pdf');
+      const suggestedPath = sourcePath
+        ? path.join(path.dirname(path.resolve(sourcePath)), fallbackName)
+        : path.join(app.getPath('documents'), fallbackName);
+
+      const { canceled, filePath } = await dialog.showSaveDialog(win, {
+        title: forceSaveAs ? 'Save PDF As' : 'Save PDF',
+        defaultPath: suggestedPath,
+        filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
+      });
+      if (canceled || !filePath) {
+        return { ok: false, canceled: true };
+      }
+      targetPath = filePath.toLowerCase().endsWith('.pdf') ? filePath : `${filePath}.pdf`;
+    }
+
+    try {
+      return await saveAnnotatedPdf({
+        sourcePath,
+        sourceBytes: payload ? payload.sourceBytes : null,
+        targetPath,
+        pageAnnotations: (payload && payload.pageAnnotations) || {},
+        hydratedPages: (payload && payload.hydratedPages) || [],
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        error: err && err.message ? err.message : 'Failed to save PDF.',
+      };
+    }
+  };
+
+  ipcMain.handle('pdf:save', (event, payload) => handleSavePdfRequest(event, payload, false));
+  ipcMain.handle('pdf:save-as', (event, payload) => handleSavePdfRequest(event, payload, true));
 
   ipcMain.handle('window:get-state', async (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);

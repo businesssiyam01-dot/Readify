@@ -145,7 +145,7 @@ export function usePdfDocument(
   } | null>(null);
   const pageTextCacheRef = useRef<{
     doc: pdfjsLib.PDFDocumentProxy | null;
-    pages: Map<number, { items: PdfTextPiece[]; hasText: boolean; hasImages: boolean }>;
+    pages: Map<number, { items: PdfTextPiece[]; hasText: boolean; hasImages?: boolean }>;
   }>({ doc: null, pages: new Map() });
   const ocrPageCacheRef = useRef<{
     doc: pdfjsLib.PDFDocumentProxy | null;
@@ -380,18 +380,14 @@ export function usePdfDocument(
         if (!cached) {
           const page = await pdfDoc.getPage(p);
           if (shouldCancel?.()) return { matches: [], hasExtractableText: true, imagePages: [] };
-          const [content, opList] = await Promise.all([
-            page.getTextContent(),
-            page.getOperatorList({ intent: 'print' }),
-          ]);
+          const content = await page.getTextContent();
           if (shouldCancel?.()) return { matches: [], hasExtractableText: true, imagePages: [] };
 
           const items = content.items.filter(
             (item): item is typeof item & PdfTextPiece => 'str' in item
           );
           const hasText = items.some((item) => item.str.trim().length > 0);
-          const hasImages = opList.fnArray.some((op) => IMAGE_OPS.has(op));
-          cached = { items, hasText, hasImages };
+          cached = { items, hasText };
           cache.set(p, cached);
         }
 
@@ -522,6 +518,21 @@ export function usePdfDocument(
           if (!task) {
             task = (async () => {
               const page = await pdfDoc.getPage(p);
+              let textCached = pageTextCacheRef.current.doc === pdfDoc
+                ? pageTextCacheRef.current.pages.get(p)
+                : undefined;
+
+              if (textCached?.hasText) {
+                if (textCached.hasImages === undefined) {
+                  const opList = await page.getOperatorList({ intent: 'print' });
+                  textCached.hasImages = opList.fnArray.some((op) => IMAGE_OPS.has(op));
+                }
+                if (!textCached.hasImages) {
+                  cache.set(p, { rotation, words: [] });
+                  return [];
+                }
+              }
+
               const unitVp = page.getViewport({ scale: 1, rotation });
               const ocrScale = Math.min(
                 2.4,

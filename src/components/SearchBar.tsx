@@ -7,14 +7,14 @@ interface SearchBarProps {
   matchCount: number;
   activeIndex: number;
   isSearching?: boolean;
+  ocrSearchEnabled?: boolean;
   ocrProgress?: { scanned: number; total: number } | null;
   usedOcrSearch?: boolean;
-  canRunOcrSearch?: boolean;
   ocrError?: string | null;
   focusTrigger?: number;
   onPrev: () => void;
   onNext: () => void;
-  onRunOcrSearch?: () => void;
+  onToggleOcrSearch?: () => void;
   onClose: () => void;
 }
 
@@ -24,14 +24,14 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   matchCount,
   activeIndex,
   isSearching = false,
+  ocrSearchEnabled = false,
   ocrProgress = null,
   usedOcrSearch = false,
-  canRunOcrSearch = false,
   ocrError = null,
   focusTrigger = 0,
   onPrev,
   onNext,
-  onRunOcrSearch,
+  onToggleOcrSearch,
   onClose,
 }) => {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -76,7 +76,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           ) : (
             <>
               {usedOcrSearch && !ocrError && (
-                <span className="search-ocr-tag" title="Matched via OCR">
+                <span className="search-ocr-tag" title="OCR results included">
                   OCR
                 </span>
               )}
@@ -88,20 +88,27 @@ export const SearchBar: React.FC<SearchBarProps> = ({
                   {ocrError}
                 </span>
               )}
-              {canRunOcrSearch && onRunOcrSearch && (
-                <button
-                  type="button"
-                  className="search-ocr-btn"
-                  onClick={onRunOcrSearch}
-                  title="Also search inside page images using OCR"
-                >
-                  <ScanText size={12} />
-                  <span>+OCR</span>
-                </button>
-              )}
             </>
           )}
         </div>
+      )}
+      {onToggleOcrSearch && (
+        <button
+          type="button"
+          className={`search-ocr-btn ${ocrSearchEnabled ? 'active' : 'off'}`}
+          onClick={onToggleOcrSearch}
+          aria-pressed={ocrSearchEnabled}
+          title={
+            ocrProgress
+              ? 'Stop OCR search'
+              : ocrSearchEnabled
+                ? 'OCR search enabled (click to turn off)'
+                : 'Enable OCR search for scanned pages & images'
+          }
+        >
+          <ScanText size={12} />
+          <span>{ocrProgress ? 'Stop OCR' : 'OCR'}</span>
+        </button>
       )}
       <button
         className="glass-btn icon-only"
